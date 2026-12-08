@@ -1,0 +1,10 @@
+.git
+.idea
+.env
+.env.*
+.npmrc
+node_modules
+dist
+data
+**/__pycache__
+**/*.pyc

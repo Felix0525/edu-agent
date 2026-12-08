@@ -1,0 +1,411 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer as httpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createServer } from "../src/server.js";
+import { loadConfig, type Config } from "../src/config.js";
+import { paperSkill } from "../src/tools/paper.js";
+import { skillVersion } from "../src/agent/workspace.js";
+
+const png = "iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAIAAAADnC86AAAATElEQVR4nO3NsQHAMAzDMIf//+yu0QPMUOEBnN2dF3iyTmMRZnZrrMGrUmMNXpUaa/Cq1FiDV6XGGrwqNdbgVamxBq9KjTV41fw8/gCD6wNNCJl4CAAAAABJRU5ErkJggg==";
+const request = {
+  task_id: "same-task",
+  skill: "paper-analysis",
+  input: { images: [{ mime_type: "image/png", data: png }], instruction: "fixture A" },
+};
+const url = "/api/v1/run";
+const usage = { prompt_tokens: 19, completion_tokens: 7, total_tokens: 26 };
+const testKey = "local-test-credential";
+type ToolCall = [name: string, args: object];
+type MockBody = {
+  messages: Array<{
+    role: string;
+    content: string | Array<{ type: string; image_url?: { url: string } }>;
+    tool_calls?: { function: { name: string } }[];
+  }>;
+  tools: Array<{ function: { name: string; parameters: unknown } }>;
+  max_tokens: number;
+};
+
+function sendSse(reply: ServerResponse, result: string | ToolCall[]) {
+  reply.setHeader("content-type", "text/event-stream");
+  const isText = typeof result === "string";
+  const delta = isText ? { role: "assistant", content: result } : {
+    role: "assistant",
+    tool_calls: result.map(([name, args], index) => ({
+      index, id: `call_${name}_${index}`, type: "function",
+      function: { name, arguments: JSON.stringify(args) },
+    })),
+  };
+  const base = { id: "local", object: "chat.completion.chunk", created: 1, model: "fixture-model" };
+  for (const chunk of [
+    { ...base, choices: [{ index: 0, delta, finish_reason: null }] },
+    { ...base, choices: [{ index: 0, delta: {}, finish_reason: isText ? "stop" : "tool_calls" }] },
+    { ...base, choices: [], usage },
+  ]) reply.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  reply.end("data: [DONE]\n\n");
+}
+
+async function fixture(t: TestContext, settings: Partial<Config> = {},
+  handler?: (body: MockBody, reply: ServerResponse, req: IncomingMessage) => void | Promise<void>) {
+  const runRoot = await mkdtemp(join(tmpdir(), "edu-agent-test-"));
+  const failures: unknown[] = [];
+  const mock = httpServer(async (req, reply) => {
+    try {
+      assert.equal(req.url, "/chat/completions");
+      assert.equal(req.headers.authorization, `Bearer ${testKey}`);
+      const buffers: Buffer[] = [];
+      for await (const chunk of req) buffers.push(chunk);
+      const body = JSON.parse(Buffer.concat(buffers).toString()) as MockBody;
+      if (handler) await handler(body, reply, req);
+      else sendSse(reply, "done");
+    } catch (error) {
+      failures.push(error);
+      reply.writeHead(400).end();
+    }
+  });
+  mock.listen(0, "127.0.0.1");
+  await once(mock, "listening");
+  const address = mock.address();
+  assert(address && typeof address === "object");
+  const app = await createServer({
+    ...loadConfig({ PYTHON: process.env.PYTHON }), key: testKey, modelId: "fixture-model",
+    baseUrl: `http://127.0.0.1:${address.port}`, runRoot, timeout: 10000, ...settings,
+  });
+  t.after(async () => {
+    await app.close();
+    mock.closeAllConnections();
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await rm(runRoot, { recursive: true, force: true });
+    assert.deepEqual(failures, []);
+  });
+  return { app, runRoot };
+}
+
+test("health, request validation and missing model configuration", async (t) => {
+  const { app } = await fixture(t, { key: undefined });
+  const health = await app.inject("/health");
+  assert.deepEqual(health.json(), { status: "ok", model_configured: false });
+  for (const payload of [
+    { ...request, task_id: "../unsafe" },
+    { ...request, task_id: "CON" },
+    { ...request, skill: "unknown-skill" },
+    { ...request, input: { images: [] } },
+    { ...request, input: { ...request.input, question_boxes: "false" } },
+    { ...request, input: { ...request.input, mineru: { "0": {} } } },
+    { ...request, input: { ...request.input, yolo: { "1": { "7": {} } } } },
+  ]) assert.equal((await app.inject({ method: "POST", url, payload })).statusCode, 400);
+  assert.equal((await app.inject({ method: "POST", url, payload: request })).statusCode, 503);
+});
+
+test("preloaded MinerU and YOLO caches are reused by page and invalid entries fall back individually", async (t) => {
+  const serviceCalls: string[] = [];
+  const auxiliary = httpServer((req, reply) => {
+    serviceCalls.push(req.url ?? "");
+    req.resume();
+    reply.writeHead(400).end();
+  });
+  auxiliary.listen(0, "127.0.0.1");
+  await once(auxiliary, "listening");
+  const address = auxiliary.address();
+  assert(address && typeof address === "object");
+  const auxiliaryUrl = `http://127.0.0.1:${address.port}`;
+  const keys = ["PAPER_ANALYSIS_MINERU_URL", "PAPER_ANALYSIS_YOLO_URL"] as const;
+  const previous = keys.map((key) => process.env[key]);
+  for (const key of keys) process.env[key] = auxiliaryUrl;
+  t.after(async () => {
+    for (const [index, key] of keys.entries()) {
+      const value = previous[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    auxiliary.closeAllConnections();
+    await new Promise<void>((resolve) => auxiliary.close(() => resolve()));
+  });
+  const image_sha256 = createHash("sha256").update(Buffer.from(png, "base64")).digest("hex");
+  const line = { id: "L1", text: "cached line", bbox: [1, 2, 15, 10] };
+  const mineru = { image_sha256, image_size: [40, 40], lines: [line], skipped_lines: 0 };
+  const brackets = { key: { schema: 1, image_sha256, size: [40, 40], category: 0 }, boxes: [[2, 4, 20, 14]] };
+  const underlines = { key: { schema: 1, image_sha256, size: [40, 40], category: 5 }, boxes: [] };
+  let step = 0;
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+    if (++step === 1) {
+      sendSse(reply, [["collect_input_aux_evidence", {}]]);
+      return;
+    }
+    const response = body.messages.find(({ role }) => role === "tool");
+    assert.equal(typeof response?.content, "string");
+    const collected = JSON.parse(String(response?.content));
+    assert.equal(collected.status, "collected");
+    const [first, second] = collected.input_images;
+    assert.equal(first.input_image_index, 1);
+    assert.equal(first.ocr.cache_hit, true);
+    assert.deepEqual(first.ocr.compact_lines, [line]);
+    assert.deepEqual(first.yolo.candidates[0].bbox, brackets.boxes[0]);
+    assert.deepEqual(first.yolo.categories.map((row: { cache_hit: boolean; requests: number }) =>
+      [row.cache_hit, row.requests]), [[true, 0], [true, 0]]);
+    assert.equal(second.input_image_index, 2);
+    assert.equal(second.ocr.status, "unavailable");
+    assert.equal(second.yolo.categories[0].requests, 1);
+    assert.equal(second.yolo.categories[1].cache_hit, true);
+    assert.equal(second.yolo.categories[1].status, "no_candidates");
+    sendSse(reply, "done");
+  });
+  const response = await app.inject({
+    method: "POST", url,
+    payload: {
+      ...request, input: {
+        ...request.input, images: [...request.input.images, ...request.input.images],
+        mineru: { "1": mineru, "2": { ...mineru, image_sha256: "0".repeat(64) } },
+        yolo: {
+          "1": { "0": brackets, "5": underlines },
+          "2": { "0": { ...brackets, key: { ...brackets.key, size: [41, 40] } }, "5": underlines },
+        },
+      },
+    },
+  });
+  assert.equal(response.statusCode, 422, response.body);
+  assert.equal(response.json().error.code, "NO_DELIVERY");
+  assert.deepEqual(serviceCalls.sort(), ["/file_parse", "/model-svc/svc/infer_all/get_page_detect_boxes"]);
+  const inputDir = join(runRoot, request.task_id, response.json().run_id, "input");
+  assert.deepEqual(JSON.parse(await readFile(join(inputDir, "mineru", "000001.json"), "utf8")), mineru);
+  assert.deepEqual(JSON.parse(await readFile(join(inputDir, "yolo", "000002-5.json"), "utf8")), underlines);
+
+  const outOfRange = await app.inject({
+    method: "POST", url, payload: { ...request, input: { ...request.input, mineru: { "2": mineru } } },
+  });
+  assert.equal(outOfRange.statusCode, 400);
+  assert.equal(outOfRange.json().error.code, "INVALID_EVIDENCE_PAGE");
+  assert.equal(step, 2);
+});
+
+test("Pi loads the skill, sends images through the provider, and accepts a real Python export", async (t) => {
+  const before = await skillVersion(paperSkill);
+  let step = 0;
+  const draft = {
+    subject: "数学", materials: [], input_images: [{
+      input_image_index: 1, questions: [{
+        id: 1, input_image_index: 1, question_code: "1", question_stem: "1 + 1 = ___",
+        question_parts: [],
+        answers: [{
+          index: 1, input_image_index: 1, type: "填空题", answer_stem: "1 + 1 = 【第1作答位】",
+          standard_answer: "2", answer_parts: [{ input_image_index: 1, bbox: [1, 1, 15, 10] }],
+        }],
+      }],
+    }],
+  };
+  const { app } = await fixture(t, {}, (body, reply) => {
+    step += 1;
+    assert.equal(body.max_tokens, 65536);
+    const images = body.messages.flatMap((message) =>
+      Array.isArray(message.content) ? message.content.filter(({ type }) => type === "image_url") : []);
+    if (step === 1) {
+      const system = body.messages.find(({ role }) => role === "system")?.content;
+      assert.equal(typeof system, "string");
+      assert.match(String(system), /<name>paper-analysis<\/name>/);
+      assert.equal(String(system).match(/<name>/g)?.length, 1);
+      assert(images.some(({ image_url }) => image_url?.url === `data:image/png;base64,${png}`));
+      assert(!body.tools.some(({ function: f }) => /^(bash|powershell|edit)$/.test(f.name)));
+      const reader = body.tools.find(({ function: f }) => f.name === "read_image");
+      assert(reader);
+      assert.deepEqual((reader.function.parameters as { required: string[] }).required, ["plan"]);
+      sendSse(reply, [
+        ["read", { path: join(paperSkill, "SKILL.md") }],
+        ["read_image", { plan: [{ input_image_index: 1, region: [0, 0, 20, 20] }] }],
+      ]);
+    } else if (step === 2) {
+      assert(body.messages.some(({ role, content }) => role === "tool" && String(content).includes("试卷分析")));
+      assert(images.some(({ image_url }) => image_url?.url.startsWith("data:image/")
+        && image_url.url !== `data:image/png;base64,${png}`));
+      sendSse(reply, [["write", { path: "work/draft.json", content: JSON.stringify(draft) }]]);
+    } else if (step === 3) {
+      sendSse(reply, [["export_final_result", {
+        draft: "work/draft.json",
+        review: { input_images: [{ input_image_index: 1, coverage_evidence: "Synthetic fixture coverage" }] },
+      }]]);
+    } else {
+      assert(body.messages.some(({ role, content }) => role === "tool" && String(content).includes('"status":"ready"')));
+      sendSse(reply, "done");
+    }
+  });
+  const response = await app.inject({
+    method: "POST", url, payload: { ...request, input: { ...request.input, delivery_mode: "low", question_boxes: false } },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  const output = response.json();
+  assert.equal(output.result.input_images[0].questions[0].answers[0].standard_answer, "2");
+  assert.equal(output.model_requests, 4);
+  assert.equal(output.usage.totalTokens, 104);
+  assert.match(await readFile(output.artifacts.html, "utf8"), /data:image\/jpeg;base64/);
+  assert.equal(await skillVersion(paperSkill), before);
+});
+
+test("concurrent same-task runs isolate sessions and work directories and reject excess runs", async (t) => {
+  const pending: ServerResponse[] = [];
+  const instructions: string[] = [];
+  const entered = Promise.withResolvers<void>();
+  const { app, runRoot } = await fixture(t, { concurrency: 2 }, (body, reply) => {
+    assert.equal(body.messages.filter(({ role }) => role === "user").length, 1);
+    const user = body.messages.find(({ role }) => role === "user");
+    const prompt = Array.isArray(user?.content)
+      ? user.content.map((block) => "text" in block ? block.text : "").join("") : user?.content;
+    const instruction = /(?:first|second)$/.exec(prompt ?? "")?.[0];
+    assert(instruction);
+    instructions.push(instruction);
+    pending.push(reply);
+    if (pending.length === 2) entered.resolve();
+  });
+  const run = (instruction: string) => app.inject({
+    method: "POST", url, payload: { ...request, input: { ...request.input, instruction } },
+  });
+  const first = run("first");
+  const second = run("second");
+  await Promise.race([entered.promise, Promise.all([first, second])]);
+  assert.equal(pending.length, 2);
+  assert.deepEqual(instructions.sort(), ["first", "second"]);
+  const excess = await run("excess");
+  assert.equal(excess.statusCode, 429);
+  for (const reply of pending) sendSse(reply, "done");
+  const results = await Promise.all([first, second]);
+  const ids: string[] = [];
+  for (const response of results) {
+    assert.equal(response.statusCode, 422, response.body);
+    const { run_id, error } = response.json();
+    assert.equal(error.code, "NO_DELIVERY");
+    ids.push(run_id);
+    const dir = join(runRoot, request.task_id, run_id);
+    assert.deepEqual((await readdir(dir)).sort(), ["input", "trace", "work"]);
+    assert.equal(JSON.parse(await readFile(join(dir, "trace/run.json"), "utf8")).model_requests, 1);
+  }
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test("provider failure releases the slot and records only safe error metadata", async (t) => {
+  let requestCount = 0;
+  const { app, runRoot } = await fixture(t, { concurrency: 1 }, (_body, reply) => {
+    if (++requestCount === 1) reply.writeHead(400).end(testKey);
+    else sendSse(reply, "done");
+  });
+  const invoke = () => app.inject({ method: "POST", url, payload: request });
+  const failed = await invoke();
+  assert.equal(failed.statusCode, 502, failed.body);
+  assert.equal(failed.json().error.code, "MODEL_FAILED");
+  const trace = await readFile(join(runRoot, request.task_id, failed.json().run_id, "trace/run.json"), "utf8");
+  assert(!trace.includes(testKey));
+  assert(!failed.body.includes(testKey));
+  assert.equal((await invoke()).statusCode, 422);
+});
+
+test("run timeout aborts the open provider request and releases the slot", async (t) => {
+  let requests = 0;
+  const cancelled = Promise.withResolvers<void>();
+  const { app } = await fixture(t, { concurrency: 1, timeout: 2200 }, (_body, reply) => {
+    if (++requests === 1) reply.once("close", () => cancelled.resolve());
+    else sendSse(reply, "done");
+  });
+  const invoke = () => app.inject({ method: "POST", url, payload: request });
+  const timedOut = await invoke();
+  assert.equal(timedOut.statusCode, 504, timedOut.body);
+  assert.equal(timedOut.json().status, "timed_out");
+  assert.equal(requests, 1);
+  await cancelled.promise;
+  assert.equal((await invoke()).statusCode, 422);
+});
+
+test("rejects malformed base64 and undecodable images", async (t) => {
+  const { app } = await fixture(t);
+  for (const data of ["!!!", "AAAA"]) {
+    const response = await app.inject({
+      method: "POST", url, payload: { ...request, input: { images: [{ data, mime_type: "image/png" }] } },
+    });
+    assert.equal(response.statusCode, 400, response.body);
+    assert.equal(response.json().error.code, "INVALID_IMAGE");
+  }
+});
+
+test("agent file tools reject access outside the assigned directories", async (t) => {
+  let step = 0;
+  let outsideFile: string;
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+    if (++step === 1) {
+      sendSse(reply, [
+        ["read", { path: outsideFile }],
+        ["write", { path: outsideFile, content: "overwritten" }],
+      ]);
+    } else {
+      const results = body.messages.filter(({ role }) => role === "tool").map(({ content }) => String(content));
+      assert(results.some((value) => value.includes("Path is outside allowed directories")));
+      assert(results.some((value) => value.includes("Writes must stay inside work/")));
+      sendSse(reply, "done");
+    }
+  });
+  outsideFile = join(runRoot, "other-file.txt");
+  await writeFile(outsideFile, "protected value");
+  const response = await app.inject({ method: "POST", url, payload: request });
+  assert.equal(response.statusCode, 422, response.body);
+  assert.equal(await readFile(outsideFile, "utf8"), "protected value");
+});
+
+test("client disconnect stops the Python MCP subprocess tree and releases the HTTP slot", { timeout: 15000 }, async (t) => {
+  const mineruStarted = Promise.withResolvers<void>();
+  const mineruClosed = Promise.withResolvers<void>();
+  const mineru = httpServer((req, reply) => {
+    assert.equal(req.url, "/file_parse");
+    req.resume();
+    reply.once("close", () => mineruClosed.resolve());
+    mineruStarted.resolve();
+  });
+  mineru.listen(0, "127.0.0.1");
+  await once(mineru, "listening");
+  const address = mineru.address();
+  assert(address && typeof address === "object");
+  const previous = process.env.PAPER_ANALYSIS_MINERU_URL;
+  const previousYolo = process.env.PAPER_ANALYSIS_YOLO_URL;
+  process.env.PAPER_ANALYSIS_MINERU_URL = `http://127.0.0.1:${address.port}`;
+  delete process.env.PAPER_ANALYSIS_YOLO_URL;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PAPER_ANALYSIS_MINERU_URL;
+    else process.env.PAPER_ANALYSIS_MINERU_URL = previous;
+    if (previousYolo !== undefined) process.env.PAPER_ANALYSIS_YOLO_URL = previousYolo;
+    mineru.closeAllConnections();
+    await new Promise<void>((resolve) => mineru.close(() => resolve()));
+  });
+  let modelRequests = 0;
+  const { app, runRoot } = await fixture(t, { concurrency: 1 }, (_body, reply) => {
+    sendSse(reply, ++modelRequests === 1 ? [["collect_input_aux_evidence", {}]] : "done");
+  });
+  const endpoint = await app.listen({ host: "127.0.0.1", port: 0 });
+  const controller = new AbortController();
+  const submit = () => fetch(endpoint + url, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(request), signal: controller.signal,
+  });
+  const pending = submit();
+  await Promise.race([mineruStarted.promise, pending.then(async (response) => {
+    assert.fail(await response.text());
+  })]);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await mineruClosed.promise;
+
+  const task = join(runRoot, request.task_id);
+  const [id] = await readdir(task);
+  const tracePath = join(task, id, "trace", "run.json");
+  let trace: string | undefined;
+  for (let attempt = 0; attempt < 50 && !trace; attempt += 1) {
+    trace = await readFile(tracePath, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!trace) await delay(50);
+  }
+  assert(trace);
+  assert.equal(JSON.parse(trace).status, "cancelled");
+  const response = await app.inject({ method: "POST", url, payload: request });
+  assert.equal(response.statusCode, 422, response.body);
+});

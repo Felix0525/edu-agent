@@ -1,0 +1,4 @@
+Pillow==12.2.0
+numpy==2.4.4
+# Enables the paper-analysis tilted_line measurement.
+opencv-python-headless==4.13.0.92
