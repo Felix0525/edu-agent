@@ -64,6 +64,19 @@ export async function runAgent(
   let workspace: string | undefined;
   let abortSession: Promise<void> | undefined;
   const stopSession = () => { if (session) abortSession ??= session.abort(); };
+  const started = performance.now();
+  const progress = (fields: object, message: string) => {
+    if (config.progressLog) log({ ...identity, ...fields }, message);
+  };
+  const heartbeat = config.progressLog ? setInterval(() => {
+    progress({
+      stage: trace.stage,
+      elapsed_ms: Math.round(performance.now() - started),
+      model_requests: trace.model_requests,
+      tools_finished: trace.tools.length,
+    }, "agent run still running");
+  }, 30_000) : undefined;
+  heartbeat?.unref();
 
   try {
     const taskDir = join(config.runRoot, request.task_id);
@@ -91,7 +104,10 @@ export async function runAgent(
       noSkills: true, additionalSkillPaths: [join(skillRoot, "SKILL.md")],
       noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
       extensionFactories: [(pi) => {
-        pi.on("before_provider_request", async () => { trace.model_requests += 1; });
+        pi.on("before_provider_request", async () => {
+          trace.model_requests += 1;
+          progress({ model_requests: trace.model_requests }, "agent model request started");
+        });
       }],
     });
     await loader.reload();
@@ -101,19 +117,32 @@ export async function runAgent(
     }
 
     signal.throwIfAborted();
+    const toolNames = prepared.tools.map(({ name }) => name);
     ({ session } = await createAgentSession({
       cwd: dir, agentDir, resourceLoader: loader, settingsManager: settings,
       sessionManager: SessionManager.inMemory(dir), modelRuntime: model.runtime,
       model: model.model, thinkingLevel: model.thinking,
-      tools: prepared.tools.map(({ name }) => name), customTools: prepared.tools,
+      tools: toolNames, customTools: prepared.tools,
     }));
     unsubscribe = session.subscribe((event) => {
+      if (event.type === "tool_execution_start") {
+        const tool = toolNames.includes(event.toolName) ? event.toolName : "unknown";
+        progress({ tool }, "agent tool started");
+      }
       if (event.type === "tool_execution_end") {
-        trace.tools.push({ tool: event.toolName, duration_ms: event.durationMs, is_error: event.isError });
+        const tool = toolNames.includes(event.toolName) ? event.toolName : "unknown";
+        const record = { tool, duration_ms: event.durationMs, is_error: event.isError };
+        trace.tools.push(record);
+        progress(record, "agent tool ended");
       }
       if (event.type === "message_end" && event.message.role === "assistant") {
         const usage = event.message.usage;
         for (const key of Object.keys(trace.usage) as Array<keyof typeof trace.usage>) trace.usage[key] += usage[key];
+        progress({
+          model_requests: trace.model_requests,
+          stop_reason: event.message.stopReason,
+          usage: { ...trace.usage },
+        }, "agent model turn ended");
       }
     });
     await session.bindExtensions({});
@@ -139,6 +168,7 @@ export async function runAgent(
     trace.status = failure.status === 504 ? "timed_out" : failure.status === 499 ? "cancelled" : "failed";
     return { ...identity, status: trace.status, failure, model_requests: trace.model_requests, usage: trace.usage };
   } finally {
+    clearInterval(heartbeat);
     signal.removeEventListener("abort", stopSession);
     const cleanup = await Promise.allSettled([abortSession, prepared?.close()]);
     unsubscribe?.();

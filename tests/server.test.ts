@@ -52,7 +52,9 @@ function sendSse(reply: ServerResponse, result: string | ToolCall[]) {
 }
 
 async function fixture(t: TestContext, settings: Partial<Config> = {},
-  handler?: (body: MockBody, reply: ServerResponse, req: IncomingMessage) => void | Promise<void>) {
+  handler?: (body: MockBody, reply: ServerResponse, req: IncomingMessage) => void | Promise<void>,
+  logger?: Parameters<typeof createServer>[1],
+) {
   const runRoot = await mkdtemp(join(tmpdir(), "edu-agent-test-"));
   const failures: unknown[] = [];
   const mock = httpServer(async (req, reply) => {
@@ -76,7 +78,7 @@ async function fixture(t: TestContext, settings: Partial<Config> = {},
   const app = await createServer({
     ...loadConfig({ PYTHON: process.env.PYTHON }), key: testKey, modelId: "fixture-model",
     baseUrl: `http://127.0.0.1:${address.port}`, runRoot, timeout: 10000, ...settings,
-  });
+  }, logger);
   t.after(async () => {
     await app.close();
     mock.closeAllConnections();
@@ -299,6 +301,45 @@ test("provider failure releases the slot and records only safe error metadata", 
   assert(!trace.includes(testKey));
   assert(!failed.body.includes(testKey));
   assert.equal((await invoke()).statusCode, 422);
+});
+
+test("progress logs appear before the run returns and exclude tool payloads", async (t) => {
+  const lines: string[] = [];
+  const secondRequest = Promise.withResolvers<ServerResponse>();
+  const toolText = "private-fixture-content";
+  let step = 0;
+  const { app } = await fixture(t, { progressLog: true }, (_body, reply) => {
+    if (++step === 1) sendSse(reply, [["write", { path: "work/progress.txt", content: toolText }]]);
+    else secondRequest.resolve(reply);
+  }, { stream: { write: (line: string) => { lines.push(line); } } });
+
+  const pending = app.inject({ method: "POST", url, payload: request });
+  const reply = await Promise.race([
+    secondRequest.promise,
+    pending.then((response) => assert.fail(response.body)),
+  ]);
+  try {
+    const events = lines.map((line) => JSON.parse(line));
+    const run = events.filter(({ task_id }) => task_id === request.task_id);
+    assert.deepEqual(run.map(({ msg }) => msg), [
+      "agent run started",
+      "agent model request started",
+      "agent model turn ended",
+      "agent tool started",
+      "agent tool ended",
+      "agent model request started",
+    ]);
+    assert(run.every(({ run_id }) => run_id && run_id === run[0].run_id));
+    const finished = run.find(({ msg }) => msg === "agent tool ended");
+    assert.equal(finished.tool, "write");
+    assert.equal(finished.is_error, false);
+    assert.equal(typeof finished.duration_ms, "number");
+    assert(!lines.join("").includes(toolText));
+    assert(!lines.join("").includes(testKey));
+  } finally {
+    sendSse(reply, "done");
+  }
+  assert.equal((await pending).statusCode, 422);
 });
 
 test("run timeout aborts the open provider request and releases the slot", async (t) => {

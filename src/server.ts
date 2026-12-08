@@ -1,10 +1,10 @@
-import Fastify, { LogController } from "fastify";
+import Fastify, { LogController, type FastifyServerOptions } from "fastify";
 import { createModel, loadConfig, type Config } from "./config.js";
 import { runAgent, resolveRunRoot, type RunRequest } from "./agent/runner.js";
 import { paperInputSchema } from "./tools/paper.js";
 import { RunError } from "./agent/errors.js";
 
-export async function createServer(config: Config = loadConfig(), logger = false) {
+export async function createServer(config: Config = loadConfig(), logger: FastifyServerOptions["logger"] = false) {
   config = { ...config, runRoot: await resolveRunRoot(config.runRoot) };
   const model = await createModel(config);
   const app = Fastify({

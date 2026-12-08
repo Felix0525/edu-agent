@@ -18,11 +18,16 @@ export function loadConfig(env = process.env) {
   if (thinking !== "off" && thinking !== "low" && thinking !== "medium" && thinking !== "high") {
     throw new Error("Invalid MODEL_THINKING");
   }
+  const progressLog = env.RUN_PROGRESS_LOG ?? "false";
+  if (progressLog !== "true" && progressLog !== "false") {
+    throw new Error("Invalid RUN_PROGRESS_LOG");
+  }
   return {
     host: env.HOST ?? "127.0.0.1",
     port: integer(env, "PORT", 3000, 65535),
     runRoot: resolve(env.RUN_ROOT ?? resolve(projectRoot, "data/runs")),
     timeout: integer(env, "RUN_TIMEOUT_MS", 1800000, 2_147_483_647),
+    progressLog: progressLog === "true",
     concurrency: integer(env, "MAX_CONCURRENT_RUNS", 2, 100),
     python: env.PYTHON || "python",
     key: env.ARK_API_KEY?.trim(),
