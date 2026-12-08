@@ -24,7 +24,7 @@ export async function createServer(config: Config = loadConfig(), logger: Fastif
   });
   app.get("/health", async () => ({ status: "ok", model_configured: Boolean(model) }));
 
-  app.post<{ Body: RunRequest }>("/api/v1/run", {
+  app.post<{ Body: RunRequest }>("/api/v1/paper-analysis/run", {
     schema: {
       body: {
         type: "object", additionalProperties: false, required: ["task_id", "skill", "input"],

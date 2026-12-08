@@ -18,7 +18,7 @@ const request = {
   skill: "paper-analysis",
   input: { images: [{ mime_type: "image/png", data: png }], instruction: "fixture A" },
 };
-const url = "/api/v1/run";
+const url = "/api/v1/paper-analysis/run";
 const usage = { prompt_tokens: 19, completion_tokens: 7, total_tokens: 26 };
 const testKey = "local-test-credential";
 type ToolCall = [name: string, args: object];
@@ -93,6 +93,7 @@ test("health, request validation and missing model configuration", async (t) => 
   const { app } = await fixture(t, { key: undefined });
   const health = await app.inject("/health");
   assert.deepEqual(health.json(), { status: "ok", model_configured: false });
+  assert.equal((await app.inject({ method: "POST", url: "/api/v1/run", payload: request })).statusCode, 404);
   for (const payload of [
     { ...request, task_id: "../unsafe" },
     { ...request, task_id: "CON" },

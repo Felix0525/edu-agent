@@ -55,7 +55,7 @@ $body = @{
   }
 } | ConvertTo-Json -Depth 6
 
-Invoke-RestMethod http://127.0.0.1:3000/api/v1/run -Method Post `
+Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
   -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body)) `
   -TimeoutSec 1805
 ```
@@ -86,7 +86,7 @@ from pathlib import Path
 def read_cache(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
-# payload 是要提交给 POST /api/v1/run 的请求体。
+# payload 是要提交给 POST /api/v1/paper-analysis/run 的请求体。
 payload["input"]["mineru"] = {
     "1": read_cache("cache/mineru/000001.json"),
 }
