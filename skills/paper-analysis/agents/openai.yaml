@@ -1,0 +1,4 @@
+interface:
+  display_name: "试卷分析"
+  short_description: "使用模型识别试卷题目、定位作答区并生成可交互的验收报告"
+  default_prompt: "使用 $paper-analysis 查看当前试卷，选择需要的工具识题、定位与复核，生成 HTML 和 JSON。"

@@ -1,0 +1,541 @@
+"""Agent Reset 的取证、草稿修订、校验和正式导出接口。"""
+import argparse
+import importlib
+import json
+from pathlib import Path
+import sys
+from uuid import uuid4
+
+from paper_mcp import PaperTools, REGION, STRING, INTEGER, array, publish_evidence, review_record, serve
+
+
+ANSWER=review_record({"question_id":INTEGER,"answer_index":INTEGER})
+ANSWER_EVIDENCE=review_record({**ANSWER["properties"],"evidence":STRING})
+IMAGE_REVIEW={"type":"object","properties":{"input_image_index":INTEGER,"coverage_evidence":STRING,
+             "evidence_ids":array(STRING)},"required":["input_image_index","coverage_evidence"],"additionalProperties":False}
+REVIEW={"type":"object","properties":{
+    "input_images":array(IMAGE_REVIEW),"no_answer_area":array(ANSWER_EVIDENCE),
+    "shared_areas":array(review_record({"answers":array(ANSWER),"evidence":STRING})),
+    "input_limitations":{
+        **array(review_record({"scope":STRING,"missing":STRING,"evidence":STRING,
+                               "input_image_indices":{**array(INTEGER),"minItems":1,"uniqueItems":True}})),
+        "description":"模型已复核确认的输入缺失。记录受影响范围、缺少的内容、核查依据和涉及的原图索引。合法记录允许导出。"
+    },
+    "unresolved":{
+        **array(review_record({"path":STRING,"reason":STRING})),
+        "description":"存在未完成核查或需修正的问题时填写。已确认的输入缺失使用 input_limitations。"
+    },
+    "missing_answer_evidence":array(ANSWER_EVIDENCE),
+},"required":["input_images"],"additionalProperties":False}
+IMAGE_REGION={"type":"object","properties":REGION["properties"],
+              "required":["mode","input_image_index"],"additionalProperties":False}
+PLAN={"plan":array(IMAGE_REGION),"images":{"enum":["original","marked","both","none"]},
+      "max_images":{"type":"integer","minimum":0,"maximum":8}}
+
+
+BBOX = {**array(INTEGER), "minItems": 4, "maxItems": 4}
+INPUT_INDEX = {**INTEGER, "minimum": 1}
+REGION_FIELDS = {"input_image_index": INPUT_INDEX, "region": BBOX}
+ATTACHMENTS = {key: PLAN[key] for key in ("images", "max_images")}
+MAX_IMAGE_ZOOM = 6
+
+
+def image_plan(**fields):
+    """声明支持批量的无模式题区参数，图序必填且区域可选。"""
+    return {**array({"type": "object", "properties": {**REGION_FIELDS, **fields},
+                     "required": ["input_image_index"], "additionalProperties": False}),
+            "minItems": 1, "maxItems": 32}
+
+
+PATCH_FIELDS = {
+    "standard_answer": STRING,
+    "correct_rule": STRING,
+    "answer_stem": STRING,
+    "type": STRING,
+    "score": {"type": ["number", "null"]},
+    "choice_options": array(review_record({"code": STRING, "content": STRING})),
+    "answer_parts": array({"type": "object", "additionalProperties": False, "properties": {
+        "input_image_index": INTEGER, "bbox": BBOX, "ref": STRING,
+        "region_id": STRING, "candidate_id": STRING, "local_bbox": BBOX,
+        "row": INTEGER, "column": INTEGER, "bbox_role": {"enum": ["geometry", "suggested_answer"]},
+    }}),
+    "fallibility_error_analysis": STRING,
+    "solve_thought": STRING,
+    "knowledge_points": array(STRING),
+    "score_points": array(review_record({"name": STRING, "correct_rule": STRING})),
+    "material_ids": array(STRING),
+}
+ANSWER_PATCH = review_record({
+    "question_id": {**INTEGER, "minimum": 1},
+    "answer_index": {**INTEGER, "minimum": 1},
+    "fields": {"type": "object", "minProperties": 1, "additionalProperties": False, "properties": PATCH_FIELDS},
+})
+
+QUESTION_MOVE = review_record({
+    "question_ids": {**array(INPUT_INDEX), "minItems": 1, "uniqueItems": True,
+                     "description": "草稿中要移动的题目 ID，使用 question.id。"},
+    "target_input_image_index": {**INPUT_INDEX, "description": "题干实际起始的目标原图索引。"},
+})
+
+
+class OriginalEvidence:
+    """复用取证桥所需的原图和证据索引，无语义状态或模型客户端。"""
+    def __init__(self,source,workspace):
+        from tools import evidence_registry, paper
+        self.workspace=workspace
+        self.evidence = evidence_registry.WorkspaceEvidence(workspace)
+        self.images=paper.input_images.load_input_images(source,workspace)
+        self.fingerprints=paper.image_fingerprints(self.images)
+        self.sizes={i:image.size for i,image in enumerate(self.images.values(),1)}
+        self.source_id=paper.read(workspace/"inputs.json")
+        self.ocr_lines={}
+
+    def regions(self):
+        return self.evidence.load()
+
+
+class ResetTools(PaperTools):
+    """直接读写用户的正式草稿，无题目登记、解题队列或验收状态机。"""
+    def __init__(self,skill,run,flags):
+        super().__init__(skill,run,flags)
+        sys.path.insert(0,str(skill.resolve()))
+        # 在握手前核对全部校验依赖，避免处理第一份草稿时才发现宿主缺文件。
+        self.result_protocol=importlib.import_module("reset_result")
+        from tools.delivery_policy import DeliveryPolicy,add_delivery_options
+        from tools import paper
+        parser=argparse.ArgumentParser(add_help=False)
+        add_delivery_options(parser)
+        self.policy=DeliveryPolicy.from_args(parser.parse_args(flags))
+        self.v4=OriginalEvidence(self.source,self.workspace)
+        (self.workspace/"allow-empty-and-shared").touch()
+        kinds = {**array({"enum": list(paper.DETECTION_KINDS + paper.MEASUREMENT_KINDS)}), "minItems": 1}
+        self.specs={
+            "collect_input_aux_evidence":("采集指定输入图的原图信息、OCR 和 YOLO。省略索引时采集全部输入图。",
+                                           {"input_image_indices": {**array(INPUT_INDEX), "minItems": 1,
+                                                                    "uniqueItems": True}}, ()),
+            "read_aux_evidence":("按原图题区或证据区域编号读取已经采集的 OCR、YOLO 和可选裁片。未采集时返回状态，不调用外部服务。",
+                                  {"plan": image_plan(), "evidence_ids": {**array(STRING), "minItems": 1, "maxItems": 32},
+                                   **ATTACHMENTS}, ()),
+            "read_image":("读取整张原图或局部裁片。同一调用可选择多个区域，并按需放大。",
+                            {"plan": image_plan(zoom={"type": "number", "minimum": 1, "maximum": MAX_IMAGE_ZOOM}),
+                             "max_images": ATTACHMENTS["max_images"]}, ("plan",)),
+            "detect_image":("测量指定原图题区的横线、括号、单元格等。区域 kinds 优先，顶层 kinds 是批次默认值。",
+                              {"plan": image_plan(kinds=kinds,
+                                                  font_height={**INTEGER, "minimum": 4, "maximum": 500},
+                                                  grid_step=INTEGER),
+                               "kinds": {**kinds, "description": "仅适用于未单独指定 kinds 的题区。"},
+                               **ATTACHMENTS}, ("plan",)),
+            "mark_and_compare_image":("将草稿的实际作答框叠到选定原图或题区，按需同时返回原图。",
+                                       {"draft": STRING, "plan": image_plan(grid_step=INTEGER),
+                                        **ATTACHMENTS}, ("draft","plan")),
+            "validate_draft":("拆分已确认的共享填空区并校验草稿，保留原文件。需要叠图时传 compare plan。",
+                            {"draft":STRING,**PLAN},("draft",)),
+            "patch_draft":("按现有题目 ID 和作答索引批量修订草稿，只传变化字段，整批校验通过才写回。",
+                            {"draft": STRING, "updates": {**array(ANSWER_PATCH), "minItems": 1}}, ("draft", "updates")),
+            "move_draft_questions": ("按题目 ID 批量修正草稿的原图归属。校验通过后写回，按题目 ID 保持顺序，不改原图坐标。",
+                                     {"draft": STRING, "moves": {**array(QUESTION_MOVE), "minItems": 1}},
+                                     ("draft", "moves")),
+            "export_final_result":("读取当前草稿及实际原图核查记录，确定性导出 result.json 和 report.html。",
+                             {"draft":STRING,"review":REVIEW},("draft","review")),
+        }
+        mode={**IMAGE_REGION,"properties":{**IMAGE_REGION["properties"],"kinds":kinds}}
+        self.specs["validate_draft"][1]["plan"]=array({**mode,"properties":{**mode["properties"],"mode":{"enum":["compare"]}}})
+
+    @staticmethod
+    def reply(result,images=()):
+        """返回 MCP 文本和可选证据附件。"""
+        return {"content":[{"type":"text","text":json.dumps(result,ensure_ascii=False,separators=(",",":"))},*images]}
+
+    def call(self,name,args):
+        """按已注册的工具 Schema 分发取证、草稿及导出操作。"""
+        if name not in self.specs:raise ValueError("Agent Reset 工具不存在")
+        _,fields,required=self.specs[name]
+        if not isinstance(args,dict) or args.keys()-fields.keys() or set(required)-args.keys():
+            raise ValueError("请按工具 Schema 填写参数")
+        if name == "collect_input_aux_evidence":
+            response = self.prepare(args.get("input_image_indices"))
+            return self.reply(publish_evidence(json.loads(response["content"][0]["text"]), self.workspace))
+        if name == "read_aux_evidence":
+            return self.read_aux_evidence(args)
+        if name == "read_image":
+            return self.read_images(args)
+        if name == "detect_image":
+            request = self.with_image_mode(args, "detect")
+            if "kinds" in request:
+                from tools import paper
+                default_kinds = request.pop("kinds")
+                if (not isinstance(default_kinds, list) or not default_kinds
+                        or any(kind not in paper.DETECTION_KINDS + paper.MEASUREMENT_KINDS for kind in default_kinds)):
+                    raise ValueError("顶层 kinds 须为非空数组，使用工具列出的检测或测量类型")
+                for row in request["plan"]:
+                    row.setdefault("kinds", default_kinds)
+            return self.inspect_regions(request)
+        if name == "mark_and_compare_image":
+            return self.inspect_regions(self.with_image_mode(args, "compare"))
+        if name=="patch_draft":return self.patch_draft(args)
+        if name == "move_draft_questions":
+            return self.move_draft_questions(args)
+        return self.draft_result(args,export=name=="export_final_result")
+
+    @staticmethod
+    def with_image_mode(args, mode):
+        """将新接口的题区转换为现有几何工具的批量计划。"""
+        plan = args["plan"]
+        if not isinstance(plan, list) or any(not isinstance(row, dict) or "mode" in row for row in plan):
+            raise ValueError("plan 须为题区对象数组，由工具名称决定操作")
+        return {**args, "plan": [{**row, "mode": mode} for row in plan]}
+
+    def read_aux_evidence(self, args):
+        """按原图题区或已登记的区域编号联合读取证据与可选裁片。"""
+        if ("plan" in args) == ("evidence_ids" in args):
+            raise ValueError("plan 和 evidence_ids 须提供其中之一")
+        if "evidence_ids" in args:
+            ids = args["evidence_ids"]
+            registry = self.v4.regions()
+            if (not isinstance(ids, list) or not 1 <= len(ids) <= 32
+                    or any(not isinstance(eid, str) or eid not in registry for eid in ids)):
+                raise ValueError("evidence_ids 须为 1–32 个有效的本轮证据区域编号")
+            plan = [{"input_image_index": registry[eid]["input_image_index"], "region": registry[eid]["region"]}
+                    for eid in ids]
+            args = {key: value for key, value in args.items() if key != "evidence_ids"}
+            args["plan"] = plan
+        return self.inspect_regions(self.with_image_mode(args, "evidence"))
+
+    def read_images(self, args):
+        """裁切指定原图并可选放大，保留与原图坐标的换算关系。"""
+        from PIL import Image
+        from math import isfinite, sqrt
+        from tools import evidence_registry, paper
+
+        plan = args["plan"]
+        limit = args.get("max_images", 4)
+        if not isinstance(plan, list) or not 1 <= len(plan) <= 32 or type(limit) is not int or not 0 <= limit <= 8:
+            raise ValueError("plan 须为 1–32 个题区，max_images 须为 0–8")
+        validated = []
+        for item in plan:
+            if not isinstance(item, dict) or set(item) - {"input_image_index", "region", "zoom"}:
+                raise ValueError("read_image 每个题区须指定 input_image_index，可选 region、zoom")
+            index = item.get("input_image_index")
+            if type(index) is not int or index not in self.v4.sizes:
+                raise ValueError("input_image_index 超出本轮原图范围")
+            region = item.get("region", [0, 0, *self.v4.sizes[index]])
+            zoom = item.get("zoom", 1)
+            if not paper.frame(region, self.v4.sizes[index]):
+                raise ValueError("region 必须是有效的原图像素框")
+            if type(zoom) not in (int, float) or not 1 <= zoom <= MAX_IMAGE_ZOOM or not isfinite(zoom):
+                raise ValueError(f"zoom 须为 1–{MAX_IMAGE_ZOOM}，省略时保持原像素尺度")
+            validated.append((index, region, zoom))
+
+        directory = self.workspace / "image-views"
+        directory.mkdir(exist_ok=True)
+        rows = []
+        for index, region, zoom in validated:
+            width, height = region[2] - region[0], region[3] - region[1]
+            effective = min(zoom, max(1, sqrt(16_000_000 / (width * height))))
+            size = [round(width * effective), round(height * effective)]
+            key = evidence_registry.canonical([index, region, size])
+            path = directory / (paper.sha256(key).hexdigest()[:24] + ".png")
+            if not path.is_file():
+                _, crop, _ = paper.prepare_view(self.v4.images, "view", index, region, ())
+                if list(crop.size) != size:
+                    crop = crop.resize(size, Image.Resampling.LANCZOS)
+                paper.save_views({}, crop, None, path, None)
+            row = {"input_image_index": index, "region": region, "image_size": size, "original_view": str(path),
+                   "display_scale": [size[0] / width, size[1] / height]}
+            rows.append({**row, "evidence_id": evidence_registry.register(self.workspace, row)})
+        response = self.attach_regions({"regions": rows}, rows, "original", limit)
+        return self.reply(publish_evidence(json.loads(response["content"][0]["text"]), self.workspace),
+                          response["content"][1:])
+
+    def read_draft(self,value):
+        """读取本轮草稿文件，校验使用已采集的证据。"""
+        from tools import paper
+        path=self.file(value)
+        if path.suffix.lower()!=".json" or path.is_relative_to(self.run/"delivery"):
+            raise ValueError("draft 须指向本轮草稿 JSON，例如 work/draft.json")
+        return paper.read(path)
+
+    def patch_draft(self, args):
+        """按稳定的题目 ID 与作答索引修订草稿，校验整批后原子替换原文件。"""
+
+        path = self.file(args["draft"])
+        if path.suffix.lower() != ".json" or not path.is_relative_to(self.workspace):
+            raise ValueError("patch_draft 的 draft 须为本轮 work 目录内的 JSON 草稿")
+        original = path.read_bytes()
+        draft = self.read_draft(args["draft"])
+        updates = args["updates"]
+        if not isinstance(updates, list) or not updates:
+            raise ValueError("updates 须为非空数组")
+
+        targets = {}
+        try:
+            for page in draft["input_images"]:
+                for question in page["questions"]:
+                    for answer in question["answers"]:
+                        key = question["id"], answer["index"]
+                        if key in targets:
+                            raise ValueError(f"草稿中的题目 ID 与作答索引重复：{key}")
+                        targets[key] = question, answer
+        except (KeyError, TypeError) as exc:
+            raise ValueError("草稿结构无法按题目 ID 和作答索引定位") from exc
+
+        source = self.v4
+        registry = source.regions()
+        changes = []
+        seen = set()
+        for i, update in enumerate(updates):
+            label = f"updates[{i}]"
+            if not isinstance(update, dict) or set(update) != {"question_id", "answer_index", "fields"}:
+                raise ValueError(f"{label} 须包含 question_id、answer_index 和 fields")
+            key = update["question_id"], update["answer_index"]
+            if any(type(value) is not int or value < 1 for value in key) or key not in targets:
+                raise ValueError(f"{label}：找不到题目 ID 与作答索引 {key}")
+            if key in seen:
+                raise ValueError(f"{label} 重复修改同一个作答位，请合并 fields")
+            seen.add(key)
+            fields = update["fields"]
+            if not isinstance(fields, dict) or not fields or fields.keys() - PATCH_FIELDS.keys():
+                raise ValueError(f"{label}.fields 须包含可修改的作答字段")
+            question, answer = targets[key]
+            changed = {field: value for field, value in fields.items() if field not in answer or json.dumps(answer[field], sort_keys=True) != json.dumps(value, sort_keys=True)}
+            if "answer_parts" in changed:
+                parts = changed["answer_parts"]
+                if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
+                    raise ValueError(f"{label}.fields.answer_parts 须为对象数组")
+                src = question["input_image_index"]
+                if parts:
+                    try:
+                        binding = self.result_protocol.resolve_model_part(parts[0], registry, source.sizes, answer_slot=True)
+                        src = binding["input_image_index"] if binding else parts[0].get("input_image_index")
+                    except (ValueError, TypeError, KeyError) as exc:
+                        raise ValueError(f"{label}.fields.answer_parts[0]：{exc}") from exc
+                if src != answer.get("input_image_index"):
+                    changed["input_image_index"] = src
+            if changed:
+                answer.update(changed)
+                changes.append({"question_id": key[0], "answer_index": key[1], "fields": list(changed)})
+
+        if not changes:
+            return self.reply({"status": "unchanged", "draft": args["draft"], "changes": []})
+        issues = self._save_validated_draft(path, original, draft, registry)
+        if issues:
+            return self.reply({"status": "invalid", "errors": issues[:25], "error_count": len(issues)})
+        return self.reply({"status": "patched", "draft": args["draft"], "changes": changes})
+
+    def move_draft_questions(self, args):
+        """按题目 ID 和目标原图批量修正归属，保留题目 ID、题文和物理坐标。"""
+        path = self.file(args["draft"])
+        if path.suffix.lower() != ".json" or not path.is_relative_to(self.workspace):
+            raise ValueError("move_draft_questions 的 draft 须为本轮 work 目录内的 JSON 草稿")
+        original = path.read_bytes()
+        draft = self.read_draft(args["draft"])
+        moves = args["moves"]
+        if not isinstance(moves, list) or not moves:
+            raise ValueError("moves 须为非空数组")
+
+        pages = {}
+        locations = {}
+        try:
+            for page in draft["input_images"]:
+                image_index = page["input_image_index"]
+                if type(image_index) is not int or image_index not in self.v4.sizes or image_index in pages:
+                    raise ValueError(f"草稿的原图索引无效或重复：{image_index}")
+                if not isinstance(page["questions"], list):
+                    raise TypeError("原图的 questions 须为数组")
+                pages[image_index] = page["questions"]
+                for question in page["questions"]:
+                    question_id = question["id"]
+                    if type(question_id) is not int or question_id < 1 or question_id in locations:
+                        raise ValueError(f"草稿中的题目 ID 无效或重复：{question_id}")
+                    locations[question_id] = (image_index, question)
+        except (KeyError, TypeError) as exc:
+            raise ValueError("草稿结构无法按原图与题目 ID 定位") from exc
+
+        requested = {}
+        for i, move in enumerate(moves):
+            label = f"moves[{i}]"
+            if not isinstance(move, dict) or set(move) != {"question_ids", "target_input_image_index"}:
+                raise ValueError(f"{label} 须包含 question_ids 和 target_input_image_index")
+            target = move["target_input_image_index"]
+            if type(target) is not int or target not in pages:
+                raise ValueError(f"{label}.target_input_image_index：草稿中没有原图 {target}")
+            question_ids = move["question_ids"]
+            if not isinstance(question_ids, list) or not question_ids:
+                raise ValueError(f"{label}.question_ids 须为非空数组")
+            for question_id in question_ids:
+                if type(question_id) is not int or question_id not in locations:
+                    raise ValueError(f"{label}.question_ids：草稿中没有题目 ID {question_id}")
+                if question_id in requested:
+                    raise ValueError(f"{label}：题目 ID {question_id} 重复移动")
+                requested[question_id] = target
+
+        changes = []
+        destinations = set()
+        for question_id, target in requested.items():
+            source, question = locations[question_id]
+            if source == target and question.get("input_image_index") == target:
+                continue
+            if source != target:
+                pages[source].remove(question)
+                pages[target].append(question)
+                destinations.add(target)
+            question["input_image_index"] = target
+            for answer in question["answers"]:
+                # 无物理分块的作答项以题干图序为准，有框时沿用自身的图序。
+                if answer.get("answer_parts") == []:
+                    answer["input_image_index"] = target
+            changes.append({"question_id": question_id, "from_input_image_index": source,
+                            "to_input_image_index": target})
+
+        if not changes:
+            return self.reply({"status": "unchanged", "draft": args["draft"], "changes": []})
+        for target in destinations:
+            pages[target].sort(key=lambda question: question["id"])
+
+        issues = self._save_validated_draft(path, original, draft, self.v4.regions())
+        if issues:
+            return self.reply({"status": "invalid", "errors": issues[:25], "error_count": len(issues)})
+        return self.reply({"status": "moved", "draft": args["draft"], "changes": changes})
+
+    def _save_validated_draft(self, path, original, draft, registry):
+        """校验整份草稿，通过后原子写回。结构错误时返回明细并保留原文件。"""
+        from tools import paper
+        source = self.v4
+        _, issues, _, _, _, _ = self.result_protocol.normalize(draft, source.sizes, self.policy, registry, source.ocr_lines)
+        if issues:
+            return issues
+        staged = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            paper.save_new(staged, draft)
+            if path.read_bytes() != original:
+                raise ValueError("草稿在修订期间发生变化，请重新读取最新草稿")
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+        return []
+
+    def normalize_draft(self,draft):
+        """为校验、叠图和交付构造同一派生视图，独立保存共享区域处理记录。"""
+        from tools import paper
+        raw=self.read_draft(draft)
+        source=self.v4
+        obj,issues,hints,answers,shared,audit=self.result_protocol.normalize(
+            raw,source.sizes,self.policy,source.regions(),source.ocr_lines)
+        info={}
+        if audit:
+            path=self.workspace/("shared-answer-regions-"+uuid4().hex[:12]+".json")
+            paper.save_new(path,{"draft":draft,"groups":audit})
+            info={"shared_answer_regions_log":str(path),"split_groups":sum(e["status"]=="split" for e in audit)}
+        return obj,issues,hints,answers,shared,info
+
+    @staticmethod
+    def review_fields(value, schema, path):
+        """检查复核中未声明的字段，避免误写索引或拼错核查项。"""
+        if isinstance(value, dict) and "properties" in schema:
+            fields = schema["properties"]
+            return [issue for key, child in value.items()
+                    for issue in (ResetTools.review_fields(child, fields[key], f"{path}.{key}") if key in fields
+                                  else [{"path": f"{path}.{key}", "reason": "不支持的复核字段"}])]
+        if isinstance(value, list) and "items" in schema:
+            return [issue for index, child in enumerate(value)
+                    for issue in ResetTools.review_fields(child, schema["items"], f"{path}[{index}]")]
+        return []
+
+    def draft_result(self,args,*,export):
+        """统一使用拆分后的视图校验、叠图及正式导出。"""
+        from tools import paper
+        source=self.v4
+        obj,issues,hints,answers,shared,info=self.normalize_draft(args["draft"])
+        if export and not issues:
+            issues.extend(self.review_fields(args["review"], REVIEW, "review"))
+        if export and not issues:
+            issues.extend(self.result_protocol.review_errors(args["review"],source.sizes,source.regions(),answers,shared))
+        if not export:
+            hints.extend({"path":f"{path}.answer_parts","reason":"正式导出前须提供实际无书写区依据",
+                          "review":{"question_id":qid,"answer_index":index,"field":"no_answer_area"}}
+                         for (qid,index),(answer,path,_) in answers.items() if not answer["answer_parts"])
+        if issues:
+            report={"status":"invalid","errors":issues,"warnings":hints}
+            if len(issues)>25:
+                details=self.workspace/("errors-"+uuid4().hex[:12]+".json")
+                paper.save_new(details,report)
+                report={**report,"errors":issues[:25],"error_count":len(issues),"details":str(details)}
+            return self.reply({**report,**info})
+        stats={"input_image_count":len(obj["input_images"]),"questions":sum(len(pg["questions"]) for pg in obj["input_images"]),
+               "answer_slots":len(answers),"answer_parts":sum(len(a["answer_parts"]) for a,_,_ in answers.values())}
+        if not export:
+            if not args.get("plan"):return self.reply({"status":"valid_structure",**stats,"warnings":hints,**info})
+            views=self.inspect_regions(args,normalized=obj)
+            return self.reply({"status":"valid_structure",**stats,"warnings":hints,**info,
+                               "views":json.loads(views["content"][0]["text"])},views["content"][1:])
+        directory=self.run/"delivery";directory.mkdir(exist_ok=True)
+        if directory.resolve()!=directory:raise ValueError("交付目录不得为链接")
+        report=directory/"report.html";result=directory/"result.json"
+        digest=paper.digest(obj["input_images"],source.images,obj["subject"],obj["materials"],
+                            fingerprints=source.fingerprints)
+        review_path=self.workspace/("export-review-"+uuid4().hex[:12]+".json")
+        html=paper.render_result(obj,source.images,"试卷分析",policy=self.policy)
+        paper.save_new(review_path,{"draft":args["draft"],"digest":digest,"review":args["review"],**info})
+        paper.write_pair(report,html,obj,result)
+        stem_warnings=[item for item in hints if item["path"].endswith(".answer_stem")]
+        return self.reply({"status":"ready",**stats,"subject":obj["subject"],"digest":digest,"html":str(report),
+                           "json":str(result),"review":str(review_path),"delivery_policy":self.policy.record(),**info,
+                           **({"warnings":stem_warnings} if stem_warnings else {})})
+
+    def inspect_regions(self,args,normalized=None):
+        """同一请求可包含多种题区证据，保留请求顺序和统一附件预算。"""
+        from tools import paper
+        plan=args["plan"]
+        limit=args.get("max_images",4)
+        if not isinstance(plan,list) or not 1<=len(plan)<=32 or type(limit) is not int or not 0<=limit<=8:
+            raise ValueError("plan 须为 1–32 个题区，max_images 须为 0–8")
+        if any(not isinstance(row,dict) or row.get("mode") not in {"evidence","view","detect","compare"} for row in plan):
+            raise ValueError("plan[].mode 须为 view、evidence、detect 或 compare")
+        issues=[]
+        for i,row in enumerate(plan):
+            allowed = REGION["properties"].keys() | ({"kinds"} if row["mode"] in {"detect", "compare"} else set())
+            for key in row.keys() - allowed:
+                issues.append({"path":f"plan[{i}].{key}","reason":"不支持的题区字段"})
+            index=row.get("input_image_index")
+            if type(index) is not int or index not in self.v4.sizes:
+                issues.append({"path":f"plan[{i}].input_image_index",
+                               "reason":f"须为 1–{len(self.v4.sizes)} 的输入原图整数索引"})
+        if issues:return self.reply({"status":"invalid","errors":issues})
+        comparison=None
+        info={}
+        if any(row["mode"]=="compare" for row in plan):
+            if "draft" not in args:raise ValueError("compare 须提供顶层 draft 路径")
+            if normalized is None:
+                normalized,issues,_,_,_,info=self.normalize_draft(args["draft"])
+                if issues:return self.reply({"status":"invalid","errors":issues[:25],"error_count":len(issues),**info})
+            items = normalized["input_images"]
+            materials = normalized["materials"]
+            questions = [question for page in items for question in page["questions"]]
+            comparison = (paper.digest(items, self.v4.images, normalized["subject"], materials,
+                                       fingerprints=self.v4.fingerprints),
+                          paper.compare_boxes(questions, materials, self.v4.sizes))
+        groups=[]
+        for row in plan:
+            joint=row["mode"]=="evidence"
+            if groups and groups[-1][0]==joint:groups[-1][1].append(row)
+            else:groups.append((joint,[row]))
+        results=[];attached=[]
+        for joint,rows in groups:
+            query={"plan":rows,"max_images":limit-len(attached),"images":args.get("images","both")}
+            if joint:
+                response=self.joint_views(query)
+            else:
+                response=self.geometry_view(query, comparison=comparison)
+            results.append(publish_evidence(json.loads(response["content"][0]["text"]),self.workspace))
+            attached.extend(response["content"][1:])
+        result=results[0] if len(results)==1 else {"groups":results}
+        return self.reply({**result,**info},attached)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("skill",type=Path)
+    parser.add_argument("run",type=Path)
+    args,flags=parser.parse_known_args()
+    tools=ResetTools(args.skill,args.run,flags)
+    serve(tools,tools.specs)

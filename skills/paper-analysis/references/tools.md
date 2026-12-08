@@ -1,0 +1,251 @@
+# 工具手册
+
+调用参数以宿主注册的 Schema 为准。按当前疑点选工具。工具返回的候选、结构校验和导出状态用于辅助核查，卷面归属、题意和作答要求由模型依据原图判断。
+
+## 工具速查
+
+### 辅助证据
+
+| 要做的事 | 工具 |
+|---|---|
+| 采集输入图的原图路径、尺寸、OCR 和 YOLO | `collect_input_aux_evidence` |
+| 查询指定区域的 OCR、YOLO 和可选裁片 | `read_aux_evidence` |
+
+### 图片
+
+| 要做的事 | 工具 |
+|---|---|
+| 看原图或裁片，可按需放大 | `read_image` |
+| 测量横线、括号和单元格，按需看叠图 | `detect_image` |
+| 对照草稿作答框与实际卷面 | `mark_and_compare_image` |
+
+### 草稿处理与交付
+
+| 要做的事 | 工具 |
+|---|---|
+| 批量修改草稿中的指定作答字段 | `patch_draft` |
+| 批量移动草稿题目到对应原图 | `move_draft_questions` |
+| 校验草稿结构，按需生成叠图 | `validate_draft` |
+| 根据草稿和复核记录导出 JSON 与 HTML | `export_final_result` |
+
+## 工具说明
+
+### 通用参数
+
+| 字段 | 类型与约定 |
+|---|---|
+| `plan` | 题区对象数组，一次 1–32 项。每项至少填 `input_image_index`，可选 `region`。各工具另有可选字段。 |
+| `plan[].input_image_index` | 必填整数。本次输入图从 1 开始编号，与卷面印刷页码无关。 |
+| `plan[].region` | 可选的四个整数 `[x1,y1,x2,y2]`，用对应原图的像素坐标。省略时取整张原图。 |
+| `images` | 可选附件类型。支持此字段的工具默认 `both`，也可传 `original`（原图或原始裁片）、`marked`（叠图）、`none`（不附图）。文本与坐标仍会返回。 |
+| `max_images` | 可选整数 0–8，默认 4。按附件数量计，原图加叠图可以占两张。实际附件还受宿主体积限制。 |
+| `draft` | 草稿 JSON 路径，例如本轮的 `work/draft.json`。`patch_draft` 和 `move_draft_questions` 的目标必须在本轮 `work` 下。 |
+| `plan[].grid_step` | 支持时可选，单位为原图像素。默认 0 表示不画坐标网格，开启时须为不小于 20 的整数。 |
+
+实际收到的图片看返回的 `attachment_items` 或附件本身；`unattached_images` 中的路径表示有图但本次未附上。
+
+### 辅助证据
+
+#### `collect_input_aux_evidence`
+
+唯一参数 `input_image_indices` 可省略。传入时是非空、无重复的本轮原图索引数组，按请求顺序返回。例如 `{"input_image_indices":[2]}`；传 `{}` 时采集全部。每张图返回 `original_image`、尺寸、OCR 和 YOLO 候选或服务状态；看原图用 `read_image`。已采集的图在本轮可以复用。辅助服务无结果时，根据原图继续核对。
+
+原图放在 `input/image/`。宿主可按下面的目录预置辅助证据。
+
+```text
+input/
+  image/000001.jpg
+  mineru/000001.json
+  yolo/000001-0.json
+  yolo/000001-5.json
+```
+
+- MinerU 使用 `work/mineru` 下标准化后的页 JSON，重命名为原图主文件名加 `.json`。需要 `image_sha256`、`image_size`、`lines` 和 `skipped_lines`，读入时按本轮图序设置 `input_image_index`。`*.middle.json` 为服务原始响应。
+- YOLO 使用 `work/yolo` 的检测缓存 JSON，按原图主文件名加 `-类别.json` 命名。`0` 为括号，`5` 为短横线。使用缓存中的 `key` 和 `boxes`，其中 `key` 至少包含 `schema`（值为 `1`）、`image_sha256`、`size` 和 `category`。
+- 按需读取时校验原图 SHA-256 和方向校正后的尺寸。有效本地证据优先，空行或空框结果同样可以复用。缺失或无效的页或类别按接口配置补采，补采结果保存在 `work`。
+
+#### `read_aux_evidence`
+
+证据区域编号由工具生成，返回字段为 `evidence_id`，以 `E` 开头。补看时传入 `read_aux_evidence.evidence_ids`，在草稿中引用该区域时填入 `region_id`。单个候选框有自己的 `candidate_id`，例如 `U2-3`。
+
+| 参数 | 必填 | 含义 |
+|---|---|---|
+| `plan` | 与 `evidence_ids` 二选一 | 按图序和可选 `region` 查题区。 |
+| `evidence_ids` | 与 `plan` 二选一 | 1–32 个本轮有效的区域编号字符串，每个编号指向已登记的原图区域。 |
+| `images`、`max_images` | 否 | 参见通用参数。 |
+
+返回与区域相交的 `ocr_lines`、`candidates` 和可选裁片或叠图。只读本轮已采集的证据，可在本地生成裁片。每个题区的 `source_status.ocr` 和 `source_status.yolo` 分别报告当前状态。`not_collected` 表示本轮还没有采集该来源；此时仍可查看裁片，如需 OCR 或 YOLO，再由模型调用 `collect_input_aux_evidence`。已采集但题区没有命中时，相应的行或候选列表为空。校验和导出也只使用已采集的证据。OCR 引用缺失时，错误会指出原图索引和行号。
+
+`read_aux_evidence` 示例：
+
+```json
+{"plan":[{"input_image_index":1,"region":[100,200,900,450]}],"images":"both","max_images":2}
+```
+
+### 图片
+
+以下三个图片工具都要求 `plan`。本节的题区对象可直接填写图序、区域和对应的可选参数。
+
+#### `read_image`
+
+| 顶层字段 | 必填 | 类型与含义 |
+|---|---|---|
+| `plan` | 是 | 题区对象数组，一次 1–32 项。每项按下表填写。 |
+| `max_images` | 否 | 0–8 的整数，默认 4，限制返回的原图或裁片附件数。 |
+
+| `plan[]` 字段 | 必填 | 类型与含义 |
+|---|---|---|
+| `input_image_index` | 是 | 本轮原图的序号，从 1 开始。 |
+| `region` | 否 | 四个整数 `[x1,y1,x2,y2]`，用该图的原图像素坐标。省略时看整图。 |
+| `zoom` | 否 | 1–6 的数值，默认 1。表示相对于原图裁片的放大倍率。若放大后超出像素预算，工具会降低倍率，实际倍率见返回的 `display_scale`。 |
+
+`region` 是原图范围。`image_size` 为返回图的 `[宽,高]`，`display_scale` 为显示图相对原图裁片的 `[横向倍率,纵向倍率]`。大裁片按体积和尺寸限制返回，以实际倍率为准。
+
+`read_image` 示例：
+
+```json
+{"plan":[{"input_image_index":1,"region":[100,200,350,360],"zoom":2}],"max_images":1}
+```
+
+#### `detect_image`
+
+顶层可选 `images`、`max_images` 和 `kinds`。顶层 `kinds` 是本次测量的默认类别。题区自带 `kinds` 时，按该题区的类别测量。两层都省略时用 `["line","brackets","frame","cell"]`。
+
+| `plan[]` 字段 | 类型与含义 |
+|---|---|
+| `kinds` | 非空的检测类别字符串数组，只作用于本题区。 |
+| `font_height` | 4–500 的整数，单位为原图像素。仅在已量得局部印刷字高时使用，辅助短线、倾斜线和印刷括号检测。 |
+| `grid_step` | 坐标网格线间距，参见通用参数。 |
+
+常用检测类别如下。
+
+| `kinds` | 适用场景 | 返回的框 |
+|---|---|---|
+| `line` | 常规直横线 | 横线及上方留出的书写空间，作为作答区候选。 |
+| `short_line` | 句中较短的填空线，含小间断 | 短线墨迹框。结合原图判断线上方的实际书写范围。 |
+| `ruled_line` | 较长的书写横线，含扫描断段 | 同行近邻片段合并后的线条框，宽度至少为裁片的约 35%。 |
+| `row_line` | 同一行有多个横线片段，需要看它们如何分组 | 按行归并的线条框，并给出行序、分段序和片段数。 |
+| `printed_brackets` | 原卷印刷的作答括号 | 左右括号配对得到的区域候选，按原图核对归属。 |
+| `cell` | 有完整印刷边框的表格格子 | 单元格内部区域及其行列序号。 |
+
+其余可用类别包括 `brackets`（括号候选）、`frame`（封闭框）、`ink_row`（印刷字行）、`horizontal_ink`（水平墨迹）、`vertical_ink`（垂直墨迹）、`curved_ink`（弯曲线墨迹）及 `tilted_line`（倾斜线）。测量候选返回在 `measurements[].candidates`，其中 `bbox` 是原图坐标。`bbox_role` 标明框是墨迹或区域候选，`suggested_answer_bbox` 存在时可用于辅助判断实际书写区。
+
+几种参数可能检出同一条线，按原图判断是否属于同一作答位。YOLO 返回的 `underline` 是候选类别，调用 `detect_image` 时使用其 Schema 中的测量类型。
+
+第一块区域沿用顶层类别，第二块单独测括号。
+
+```json
+{
+  "kinds": ["line", "short_line"],
+  "plan": [
+    {"input_image_index": 1, "region": [100, 200, 900, 450]},
+    {"input_image_index": 1, "region": [100, 500, 900, 750], "kinds": ["printed_brackets"]}
+  ],
+  "images": "marked",
+  "max_images": 2
+}
+```
+
+#### `mark_and_compare_image`
+
+| 顶层字段 | 必填 | 类型与含义 |
+|---|---|---|
+| `draft` | 是 | 本轮草稿 JSON 路径，例如 `work/draft.json`。 |
+| `plan` | 是 | 题区对象数组，一次 1–32 项。每项按下表填写。 |
+| `images` | 否 | 附件类型。默认 `both` 同时返回原图与叠图，也可用 `original` 只返回原图、`marked` 只返回叠图、`none` 省略图片附件。 |
+| `max_images` | 否 | 0–8 的整数，默认 4。一个题区的原图和叠图各占一张。 |
+
+| `plan[]` 字段 | 必填 | 类型与含义 |
+|---|---|---|
+| `input_image_index` | 是 | 本轮原图的序号，从 1 开始。 |
+| `region` | 否 | 四个整数 `[x1,y1,x2,y2]`，用该图的原图像素坐标。省略时对照整图。 |
+| `grid_step` | 否 | 原图像素为单位的网格间距。默认 0 表示不画网格，开启时须为不小于 20 的整数。 |
+
+根据草稿和本轮框开关生成叠图。区域和框保持一致时可以复用叠图，`image_cache_hit` 表示本次是否复用。
+
+```json
+{"draft":"work/draft.json","plan":[{"input_image_index":1,"region":[100,200,900,450]}],"images":"both","max_images":2}
+```
+
+### 草稿处理与交付
+
+#### `patch_draft`
+
+草稿结构和引用方式见[输出约定](./output.md)中的「草稿写法与证据引用」。
+
+必填 `draft` 和非空数组 `updates`。每个更新对象必填：
+
+| 字段 | 类型与含义 |
+|---|---|
+| `question_id` | 正整数，取草稿题目的 `id`。 |
+| `answer_index` | 正整数，取该题内的 `answer.index`。 |
+| `fields` | 非空对象，只包含要替换的作答字段。同一作答项的多处修改合为一个更新对象。 |
+
+可改字段为 `answer_stem`、`type`、`standard_answer`、`correct_rule`、`fallibility_error_analysis`、`solve_thought`（字符串），`score`（数字或 `null`），以及 `answer_parts`、`choice_options`、`knowledge_points`、`score_points`、`material_ids`（数组）。字段内容沿用[输出约定](./output.md)。
+
+下面同时修改题目 ID 42 的答案和题目 ID 57 的作答框。
+
+```json
+{
+  "draft": "work/draft.json",
+  "updates": [
+    {"question_id": 42, "answer_index": 1, "fields": {"standard_answer": "keeps on"}},
+    {"question_id": 57, "answer_index": 1, "fields": {
+      "answer_parts": [{"input_image_index": 1, "bbox": [100, 580, 320, 610]}]
+    }}
+  ]
+}
+```
+
+- 数组字段整体替换。补一条书写线时，`answer_parts` 要同时传已有实框和新框。作答框跨图时，工具将作答项的图序更新为首个分块所在的原图。
+- `patched` 表示校验后已写回，`unchanged` 表示提交内容与草稿一致。失败时草稿保持原样，按返回的字段路径或错误原因修正后再提交。位置改动需要看图时，用 `mark_and_compare_image` 核对该题区。
+
+#### `move_draft_questions`
+
+必填 `draft` 和非空数组 `moves`。每个移动对象包含：
+
+| 字段 | 类型与含义 |
+|---|---|
+| `question_ids` | 非空正整数数组，填草稿中题目的 `id`。同一题在整次调用中只移动一次。 |
+| `target_input_image_index` | 正整数，题干实际起始的目标原图索引。 |
+
+```json
+{"draft":"work/draft.json","moves":[{"question_ids":[63,64,65],"target_input_image_index":5}]}
+```
+
+按目标原图调整题目所属的 `questions` 数组和题目级图序，题目 ID、题文和物理框的坐标保持原样。有物理分块的作答项继续使用其自身的原图索引，无分块时随题干图序更新。目标页按已有题目 ID 保持阅读顺序，整批校验通过后写回。题干框与目标图冲突或题目 ID 顺序不合法时，按返回的错误路径修正。
+
+`moved` 表示已写回，`changes` 列出移动的题目 ID 和原图索引。`unchanged` 表示题目已经在对应原图。参数或结构有误时保留原草稿。
+
+#### `validate_draft`
+
+必填 `draft`。只校验结构时传草稿路径；需要同轮生成叠图时，在可选 `plan` 的每项加上必填的 `mode:"compare"`，并可设置 `grid_step`、顶层 `images` 和 `max_images`。`kinds`、`font_height` 仅用于测量，校验叠图时省略。通过时返回 `valid_structure`，结构错误返回 `invalid` 和错误路径。
+
+```json
+{"draft":"work/draft.json","plan":[{"mode":"compare","input_image_index":1,"region":[100,200,900,450]}],"images":"marked","max_images":1}
+```
+
+草稿存在错误时先按返回的字段路径修正，再按需看叠图。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
+
+#### `export_final_result`
+
+必填 `draft`（草稿路径）和 `review`（复核对象）。校验合格后生成 `result.json`、`report.html` 和复核记录。整卷已核对后可直接导出；`ready` 表示导出完成。若失败，按报出的字段和原因修正。最终报告从结果 JSON 渲染并内嵌原图。
+
+`export_final_result` 示例：
+
+```json
+{"draft":"work/draft.json","review":{"input_images":[{"input_image_index":1,"coverage_evidence":"核对整张原图的两栏、栏首续题及页尾作答区"}],"input_limitations":[{"scope":"阅读第59题","missing":"续页上的选项 B–D","evidence":"检查本次唯一输入图，末题只印到选项 A","input_image_indices":[1]}],"missing_answer_evidence":[{"question_id":59,"answer_index":1,"evidence":"缺少选项 B–D，无法确认标准答案"}],"unresolved":[]}}
+```
+
+以下字段均为对象数组。除 `input_images` 必填外，其余按实际情况填写，适用时须提供。
+
+| `review` 字段 | 每项填写什么 | 何时填写 |
+|---|---|---|
+| `input_images` | `input_image_index`（整数）、`coverage_evidence`（核查说明）；可选 `evidence_ids`（本轮区域编号字符串数组）。 | 按输入顺序覆盖全部原图，每张一项，包括无题页。 |
+| `input_limitations` | `scope`、`missing`、`evidence`（非空字符串）和 `input_image_indices`（非空、无重复的原图索引数组）。 | 确认缺录音、续页或选项等输入时填写，同一原因可合并。选择题有标准答案但无选项时，也须记录缺少选项的依据。 |
+| `unresolved` | `path`（问题位置）、`reason`（原因），均为字符串。 | 卷面可见但遗漏、框错或仍有关键疑点时填写。非空会阻断导出。 |
+| `missing_answer_evidence` | `question_id`、`answer_index`（整数）和 `evidence`（非空依据）。 | 非作文的 `standard_answer` 留空时，按作答项登记。 |
+| `no_answer_area` | `question_id`、`answer_index`（整数）和 `evidence`（非空依据）。 | 专属作答区和对应子问题文位置均未提供，`answer_parts` 留空时，按作答项登记。 |
+| `shared_areas` | `answers`（至少两个不同的作答对象，每项含 `question_id`、`answer_index`）和 `evidence`（非空依据）。 | 多个作答项确实需共用同一位置。 |
+
+交付档位和框开关由宿主设置。关闭题干框或材料框时，保留正文、引用和必要题图。低档和高级采用相同的语义完整性要求。

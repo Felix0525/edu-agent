@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>试卷分析 · 题目与作答位置</title>
+<style>
+body{font:15px/1.55 system-ui,sans-serif;color:#162538;background:#f3f6fa;margin:0}
+main{max-width:1540px;margin:auto;padding:26px}
+h1{font-size:26px;margin:0 0 10px} h2{font-size:19px;margin:14px 0 8px}
+section{margin:14px 0;padding:16px;background:white;border:1px solid #dee6ee;border-radius:10px}
+.toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+select,button{font:inherit;color:inherit;background:#fff;border:1px solid #bdc9d5;border-radius:6px;padding:5px 8px}
+a{color:#154da3}.blue{color:#2563eb}.green{color:#047857}.violet{color:#8052ba}.red{color:#b91c1c}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,420px);gap:16px;align-items:start}
+.canvas{position:relative;background:white;border:1px solid #dce4ed}.canvas img{display:block;width:100%}
+svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+rect{fill:none;stroke-width:1.35;vector-effect:non-scaling-stroke}
+.stem{stroke:#2563eb}.figure{stroke:#8052ba;stroke-dasharray:5 3}.answer{stroke:#047857}.option-row{stroke:#dc2626}.material{stroke:#a16207}.active rect{stroke-width:3}
+.muted{opacity:.14}.questions{display:grid;gap:10px;max-height:850px;overflow:auto;padding:2px 4px 2px 2px}
+.question-card{border:1px solid #dbe4ee;border-radius:8px;padding:10px;min-width:0;overflow-wrap:anywhere}
+.question-card.selected{border-color:#2563eb}
+.question-card h2,.answer-card h3{font-size:inherit;margin:0}
+.question-card button{width:100%;text-align:left;cursor:pointer}
+.question-card button[aria-pressed=true]{background:#ecf4ff;border-color:#2563eb}
+.question-text{white-space:pre-wrap;margin:8px 0}
+.answer-list{display:grid;gap:6px;margin-top:10px}
+.answer-card{border-top:1px solid #e2e8f0;padding-top:6px}
+.answer-card button{background:#f4f7fa;border-color:transparent}
+.answer-details{margin:6px 0 2px;font-size:13px}
+.answer-details dt{font-weight:600;color:#465a6d;margin-top:4px}
+.answer-details dd{margin:0;white-space:pre-wrap}
+.small{font-size:13px;color:#465a6d} summary{cursor:pointer} ul{padding-left:20px}
+@media(max-width:920px){.layout{grid-template-columns:1fr}.questions{max-height:400px}main{padding:12px}}
+</style>
+<main>
+  <header><h1 id="heading">试卷分析</h1><p id="runinfo"></p></header>
+  <section>
+    <div class="toolbar">
+      <label>卷页 <select id="page"></select></label>
+      <label id="stem-toggle"><input id="stems" type="checkbox" checked><span id="stemlabel" class="blue">题干框</span><span id="figurelabel" class="violet">与题图</span></label>
+      <label><input id="answers" type="checkbox" checked><span class="green">作答框</span></label>
+      <label id="material-toggle" hidden><input id="materialboxes" type="checkbox" checked>材料框</label>
+      <span class="red" id="optionlegend" hidden>红框为整行选项作答区</span>
+      <button id="reset" type="button">显示全部题目</button>
+      <button id="jump" type="button" hidden>查看跨页作答框</button>
+      <a id="download" href="">打开渲染标注图</a>
+    </div>
+    <p class="small" id="pageinfo"></p>
+    <details id="shared" hidden><summary>本页相关材料</summary><div id="sharedtext"></div></details>
+    <div class="layout">
+      <div class="canvas"><img id="original" alt="试卷原图"><svg id="overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+      <div class="questions" id="questions"></div>
+    </div>
+  </section>
+</main>
+<script>
+const data = /*PAYLOAD*/null;
+const ids = Object.fromEntries(['heading','runinfo','page','stems','answers','material-toggle','materialboxes','reset','jump','download','pageinfo','shared','sharedtext','original','overlay','questions','optionlegend'].map(id=>[id,document.getElementById(id)]));
+const materials = data.materials || [];
+function linkedMaterials(questions) {
+  return questions.flatMap(q=>q.answer_details?.flatMap(slot=>slot.material_ids||[])||[]);
+}
+const referencedMaterialIds = new Set(data.input_images.flatMap(entry=>
+  Object.values(entry.layers).flatMap(layer=>linkedMaterials(layer.questions))));
+const svg = 'http://www.w3.org/2000/svg';
+let active = -1;
+let activeSlot = null;
+function add(parent, tag, label) {
+  const el = document.createElement(tag);
+  if(label !== undefined) el.textContent = label;
+  parent.append(el);
+  return el;
+}
+function frame(parent, box, cls) {
+  if(!box) return;
+  const el = document.createElementNS(svg,'rect');
+  const [x,y,x2,y2] = box;
+  for(const [k,v] of Object.entries({x,y,width:x2-x,height:y2-y,class:cls})) el.setAttribute(k,v);
+  parent.append(el);
+}
+function selectQuestion(index, slot=null) {
+  const deselect=active===index && activeSlot===slot;
+  active=deselect?-1:index;
+  activeSlot=deselect?null:slot;
+  render();
+  document.getElementById(`question-${index}-${slot??'title'}`).focus({preventScroll:true});
+}
+function showAnswer(parent, slot, questionIndex) {
+  const card=add(parent,'div');
+  card.className='answer-card';
+  const title=add(card,'h3');
+  const score=slot.score==null?'':` · ${slot.score} 分`;
+  const button=add(title,'button',[`作答子问 ${slot.index}`,slot.type].filter(Boolean).join(' · ')+score);
+  button.id=`question-${questionIndex}-${slot.index}`;
+  button.type='button';
+  button.setAttribute('aria-pressed',active===questionIndex && activeSlot===slot.index);
+  button.onclick=()=>selectQuestion(questionIndex,slot.index);
+  const details=add(card,'dl'); details.className='answer-details';
+  const entry=(label,value)=>{
+    if(!value) return;
+    add(details,'dt',label);
+    add(details,'dd',value);
+  };
+  entry('作答题文',slot.answer_stem);
+  entry('选项',slot.choice_options?.map(option=>`${option.code} ${option.content||'（图形）'}`).join('\n'));
+  entry('参考答案',slot.standard_answer);
+  entry('知识点',slot.knowledge_points?.join('、'));
+  entry('评阅规则',slot.correct_rule);
+  entry('得分点',slot.score_points?.map(point=>`${point.name} · ${point.correct_rule}`).join('\n'));
+  entry('易错分析',slot.fallibility_error_analysis);
+  entry('解题思路',slot.solve_thought);
+  if(slot.material_ids?.length) {
+    add(details,'dt','关联材料');
+    const links=add(details,'dd');
+    for(const materialId of slot.material_ids) {
+      const link=add(links,'button',`查看材料 ${materialId}`);
+      link.type='button';
+      link.onclick=()=>{
+        const target=document.getElementById(`material-${materialId}`);
+        ids.shared.open=true;
+        target.open=true;
+        target.scrollIntoView({block:'nearest'});
+        target.querySelector('summary').focus({preventScroll:true});
+      };
+    }
+  }
+  const remote=(slot.linked_parts||[]).map(link=>link.input_image_index);
+  if(remote.length) entry('跨图作答位置',[...new Set(remote)].join('、'));
+  if(!details.children.length) details.remove();
+}
+function showMaterials(page, layer) {
+  const pageIndex=Number(ids.page.value)+1;
+  const linkedIds=new Set(linkedMaterials(layer.questions));
+  const visible=materials.filter(material=>linkedIds.has(material.id) ||
+    material.parts.some(part=>part.input_image_index===pageIndex) ||
+    (pageIndex===1 && !material.parts.length && !referencedMaterialIds.has(material.id)));
+  ids.shared.hidden=!visible.length && !page.material;
+  ids.sharedtext.replaceChildren();
+  for(const material of visible) {
+    const item=add(ids.sharedtext,'details');
+    item.id=`material-${material.id}`;
+    add(item,'summary',`材料 ${material.id}`);
+    if(material.content) add(item,'p',material.content).className='question-text';
+    for(const sourcePage of new Set(material.parts.map(part=>part.input_image_index))) {
+      if(sourcePage===pageIndex) continue;
+      const button=add(item,'button',`查看原图 ${sourcePage}`);
+      button.type='button';
+      button.onclick=()=>{
+        ids.page.value=sourcePage-1;
+        ids.materialboxes.checked=true;
+        ids.page.onchange();
+        ids.original.scrollIntoView({block:'nearest'});
+      };
+    }
+  }
+  if(page.material) {
+    for(const text of [page.material.title,page.material.instruction,page.material.word_bank?.join(' · '),page.material.passage]) {
+      if(text) add(ids.sharedtext,'p',text);
+    }
+  }
+  ids['material-toggle'].hidden=!layer.material_boxes?.length;
+  if(ids.materialboxes.checked) (layer.material_boxes||[]).forEach(box=>frame(ids.overlay,box,'material'));
+}
+const mode = {low:'低档交付',advanced:'高级交付'}[data.delivery_policy?.delivery_mode];
+const reportInfo = [data.subject || '未知', `${data.input_images.length} 张原图`];
+if(mode) reportInfo.push(mode);
+if(data.delivery_policy?.question_boxes===false) {
+  reportInfo.push('题干框关闭');
+  document.getElementById('stemlabel').hidden=true;
+  document.getElementById('figurelabel').textContent='题图';
+  document.getElementById('stem-toggle').hidden=!data.input_images.some(entry=>
+    Object.values(entry.layers).some(layer=>
+      layer.incoming_stems?.length || layer.incoming_figures?.length || layer.questions.some(q=>q.figure_parts?.length)));
+}
+if(data.delivery_policy?.material_boxes===false) reportInfo.push('材料框关闭');
+ids.runinfo.textContent = reportInfo.join(' · ');
+if(data.heading) ids.heading.textContent = document.title = data.heading;
+for(const [i,p] of data.input_images.entries()) add(ids.page,'option',`图 ${i+1} · ${p.name}`).value=i;
+function render() {
+  const page = data.input_images[Number(ids.page.value)], layer = page.layers.final;
+  ids.original.src='images/'+page.name+'.jpg';
+  ids.download.href='images/'+page.name+'_annotated.jpg';
+  ids.overlay.replaceChildren();
+  const sidebarScroll=ids.questions.scrollTop;
+  ids.questions.replaceChildren();
+  const selected=layer.questions[active];
+  const linked=activeSlot===null
+    ? selected?.linked_answers?.[0]
+    : selected?.answer_details?.find(slot=>slot.index===activeSlot)?.linked_parts?.[0];
+  const linkedPage=linked ? data.input_images.findIndex(p=>p.input_image_index===linked.input_image_index) : -1;
+  ids.jump.hidden=linkedPage<0;
+  ids.jump.onclick=()=>{
+    if(linkedPage<0) return;
+    ids.page.value=linkedPage;
+    ids.answers.checked=true;
+    active=-1; activeSlot=null;
+    render();
+  };
+  ids.optionlegend.hidden = !layer.questions.some(q=>q.kind === 'option_row');
+  showMaterials(page,layer);
+  const incomingCount=(layer.incoming||[]).reduce((n,item)=>n+item.boxes.length,0);
+  const subquestionCount=layer.questions.reduce((n,q)=>n+(q.slot_count??q.answer_groups?.length??q.answers.length),0);
+  ids.pageinfo.textContent = `${layer.questions.length} 道题 · ${subquestionCount} 个作答子问 · ${layer.questions.reduce((n,q)=>n+q.answers.length,0)+incomingCount} 个作答框`;
+  if(ids.answers.checked) for(const incoming of layer.incoming || []) incoming.boxes.forEach(b=>frame(ids.overlay,b,'answer'));
+  if(ids.stems.checked) (layer.incoming_stems||[]).forEach(b=>frame(ids.overlay,b,'stem'));
+  if(ids.stems.checked) (layer.incoming_figures||[]).forEach(b=>frame(ids.overlay,b,'figure'));
+  layer.questions.forEach((q,i)=>{
+    const group=document.createElementNS(svg,'g');
+    ids.overlay.append(group);
+    if(active>=0) group.setAttribute('class',i===active?'active':'muted');
+    if(ids.stems.checked && (q.kind !== 'option_row' || !ids.answers.checked ||
+                            !q.answers.some(box=>box.every((value,i)=>value===q.box?.[i]))))
+      (q.stem_parts?.length?q.stem_parts:[q.box]).forEach(b=>frame(group,b,'stem'));
+    if(ids.stems.checked) (q.figure_parts||[]).forEach(b=>frame(group,b,'figure'));
+    const answerClass=q.kind==='option_row'?'option-row':'answer';
+    const selectedSlot=i===active && q.answer_details?.find(slot=>slot.index===activeSlot);
+    if(ids.answers.checked && selectedSlot?.boxes) {
+      for(const slot of q.answer_details) {
+        const slotGroup=document.createElementNS(svg,'g');
+        if(slot.index!==activeSlot) slotGroup.setAttribute('class','muted');
+        group.append(slotGroup);
+        slot.boxes.forEach(box=>frame(slotGroup,box,answerClass));
+      }
+    } else if(ids.answers.checked) {
+      q.answers.forEach(box=>frame(group,box,answerClass));
+    }
+    const card=add(ids.questions,'article');
+    card.className=i===active?'question-card selected':'question-card';
+    const title=add(card,'h2');
+    const button=add(title,'button');
+    button.id=`question-${i}-title`;
+    button.type='button';
+    button.setAttribute('aria-pressed',i===active && activeSlot===null);
+    button.onclick=()=>selectQuestion(i);
+    const links=q.linked_answers||[];
+    const logical=q.slot_count??((q.answer_groups?.length??q.answers.length)+links.reduce((n,l)=>n+(l.same_slot?0:l.boxes.length),0));
+    add(button,'strong',[q.section,`第 ${q.no} 题`,`${logical} 个作答子问`,
+                          q.score==null?'':`${q.score} 分`].filter(Boolean).join(' · '));
+    add(card,'p',q.text).className='question-text';
+    const kinds={choice_space:'选择括号',option_row:'整行选项',inline:'题内空位',ruled:'作答横线',grid:'表格或答题框',numbered_area:'独立编号答题区',free_space:'作答留白',shared:'共享答题区'};
+    const status=[
+      kinds[q.kind], q.content_type,
+      q.answer_status==='no_visible_space'?'卷面无独立作答框':'',
+      q.answer_status==='format_example'?'题面展示答题格式，实际要求在答题纸上作答':'',
+      links.length?'作答位置在图 '+[...new Set(links.map(link=>link.input_image_index))].join('、'):'',
+    ].filter(Boolean);
+    if(status.length) add(card,'div',status.join(' · ')).className='small';
+    if(logical) {
+      const list=add(card,'div'); list.className='answer-list';
+      const details=new Map((q.answer_details||[]).map(slot=>[slot.index,slot]));
+      for(let slotIndex=1;slotIndex<=logical;slotIndex++) {
+        showAnswer(list,{index:slotIndex,type:q.answer_types?.[slotIndex-1],...details.get(slotIndex)},i);
+      }
+    }
+  });
+  ids.questions.scrollTop=sidebarScroll;
+}
+for(const k of ['stems','answers','materialboxes']) ids[k].onchange=render;
+ids.page.onchange=ids.reset.onclick=()=>{active=-1;activeSlot=null;render()};
+render();
+</script>
