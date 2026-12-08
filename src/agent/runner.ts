@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { projectRoot, type Config, type createModel } from "../config.js";
 import { paperSkill, preparePaper, type PaperInput } from "../tools/paper.js";
 import { RunError } from "./errors.js";
-import { skillVersion, within } from "./workspace.js";
+import { readErrorCode, skillVersion, within } from "./workspace.js";
 
 export const skills = {
   "paper-analysis": {
@@ -55,7 +55,7 @@ export async function runAgent(
     },
     started_at: new Date().toISOString(), ended_at: "",
     model_requests: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
-    tools: [] as Array<{ tool: string; duration_ms?: number; is_error: boolean }>,
+    tools: [] as Array<{ tool: string; duration_ms?: number; is_error: boolean; error_code?: string }>,
     status: "running", stage: "workspace", error: undefined as string | undefined,
   };
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
@@ -131,7 +131,10 @@ export async function runAgent(
       }
       if (event.type === "tool_execution_end") {
         const tool = toolNames.includes(event.toolName) ? event.toolName : "unknown";
-        const record = { tool, duration_ms: event.durationMs, is_error: event.isError };
+        const record = {
+          tool, duration_ms: event.durationMs, is_error: event.isError,
+          ...(tool === "read" && event.isError ? { error_code: readErrorCode(event.result) } : {}),
+        };
         trace.tools.push(record);
         progress(record, "agent tool ended");
       }

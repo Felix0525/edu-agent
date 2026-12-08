@@ -127,6 +127,8 @@ data/runs/<task_id>/<run_id>/
 
 任务结束后可从运行目录查看 `trace/run.json`。需要实时查看时，在 `.env` 设置 `RUN_PROGRESS_LOG=true`，用包含此功能的镜像重新创建容器，再运行 `docker logs --follow edu-agent`。日志按 `task_id` 和 `run_id` 标识每轮，记录模型请求和累计用量、工具开始与结束，以及每 30 秒一次的运行状态。默认只输出整轮开始、结束和异常。
 
+读取文件失败时，日志和 `trace/run.json` 会记录 `error_code`，例如 `READ_NOT_FOUND` 或 `READ_PATH_DENIED`。
+
 ## Skill 兼容性
 
 | 文件或能力 | 调查和接入结果 |

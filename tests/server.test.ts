@@ -303,6 +303,41 @@ test("provider failure releases the slot and records only safe error metadata", 
   assert.equal((await invoke()).statusCode, 422);
 });
 
+test("Pi reads skill-relative references and distinguishes missing files from blocked paths", async (t) => {
+  let step = 0;
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+    if (++step === 1) {
+      sendSse(reply, [
+        ["read", { path: "./references/tools.md" }],
+        ["read", { path: "grading/quick-guide.txt" }],
+        ["read", { path: "references/examples/cloze-answer-bracket.jpg" }],
+        ["read", { path: "cloze-option-row.jpg" }],
+        ["read", { path: "references/missing-fixture.md" }],
+        ["read", { path: "../another-run/work/draft.json" }],
+      ]);
+      return;
+    }
+    const toolMessages = body.messages.filter(({ role }) => role === "tool");
+    assert.match(String(toolMessages[0].content), /工具手册/);
+    assert.match(String(toolMessages[1].content), /书面作答评阅参考/);
+    assert.match(String(toolMessages[2].content), /Read image file/);
+    assert.match(String(toolMessages[3].content), /Read image file/);
+    assert(body.messages.some(({ content }) => Array.isArray(content)
+      && content.some(({ image_url }) => image_url?.url.startsWith("data:image/")
+        && image_url.url !== `data:image/png;base64,${png}`)));
+    sendSse(reply, "done");
+  });
+  const response = await app.inject({ method: "POST", url, payload: request });
+  assert.equal(response.statusCode, 422, response.body);
+  const trace = JSON.parse(await readFile(join(
+    runRoot, request.task_id, response.json().run_id, "trace/run.json",
+  ), "utf8"));
+  const records = trace.tools as Array<{ is_error: boolean; error_code?: string }>;
+  assert.equal(records.filter(({ is_error }) => !is_error).length, 4);
+  assert.deepEqual(records.filter(({ is_error }) => is_error).map(({ error_code }) => error_code).sort(),
+    ["READ_NOT_FOUND", "READ_PATH_DENIED"]);
+});
+
 test("progress logs appear before the run returns and exclude tool payloads", async (t) => {
   const lines: string[] = [];
   const secondRequest = Promise.withResolvers<ServerResponse>();

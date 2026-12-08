@@ -1,8 +1,31 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, sep, join } from "node:path";
-import { createReadToolDefinition, createWriteToolDefinition, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, relative, sep, join } from "node:path";
+import {
+  createReadToolDefinition, createWriteToolDefinition, detectSupportedImageMimeTypeFromFile, type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+
+const readErrors = {
+  READ_PATH_DENIED: "Path is outside allowed directories",
+  READ_NOT_FOUND: "File not found. Use a path relative to the Skill root for references, such as references/tools.md.",
+  READ_NOT_A_FILE: "Path does not point to a regular file",
+  READ_AMBIGUOUS_PATH: "More than one Skill reference has this name. Use a path relative to the Skill root.",
+  READ_ABORTED: "Operation aborted",
+  READ_FAILED: "Could not read the file",
+};
+type ReadErrorCode = keyof typeof readErrors;
+
+class ReadError extends Error {
+  constructor(readonly code: ReadErrorCode) {
+    super(readErrors[code]);
+  }
+}
+
+export function readErrorCode(result: unknown): ReadErrorCode {
+  const code = (result as { details?: { error_code?: unknown } } | undefined)?.details?.error_code;
+  return typeof code === "string" && Object.hasOwn(readErrors, code) ? code as ReadErrorCode : "READ_FAILED";
+}
 
 export function within(root: string, path: string) {
   const rel = relative(root, path);
@@ -29,21 +52,72 @@ export async function skillVersion(root: string) {
 export function fileTools(run: string, skill: string): ToolDefinition[] {
   const work = join(run, "work");
   const readable = [skill, work, join(run, "input"), join(run, "delivery")];
+  const references = join(skill, "references");
+  const referenceFolders = [references, join(references, "grading"), join(references, "examples")];
+  const repoSkillPath = join(run, "skills", basename(skill));
+
+  async function skillLink(path: string) {
+    if (within(repoSkillPath, path)) return join(skill, relative(repoSkillPath, path).split("#", 1)[0]);
+    if (!within(run, path)) return path;
+    const link = relative(run, path).split("#", 1)[0];
+    const root = link.split(sep, 1)[0];
+    if (link === "SKILL.md" || root === "references") return join(skill, link);
+    if (root === "grading" || root === "examples") return join(references, link);
+    if (basename(link) === link && [".md", ".txt", ".png", ".jpg", ".jpeg"].includes(extname(link))) {
+      const matches = await Promise.all(referenceFolders.map(async (folder) => {
+        const candidate = join(folder, link);
+        const info = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        return info?.isFile() ? candidate : undefined;
+      }));
+      const found = matches.filter((candidate) => candidate !== undefined);
+      if (found.length > 1) throw new ReadError("READ_AMBIGUOUS_PATH");
+      return found[0] ?? join(references, link);
+    }
+    return path;
+  }
 
   async function checkRead(path: string) {
-    if (!readable.some((root) => within(root, path))) throw new Error("Path is outside allowed directories");
-    const actual = await realpath(path);
-    if (!readable.some((root) => within(root, actual))) throw new Error("Path is outside allowed directories");
+    const candidate = readable.some((root) => within(root, path)) ? path : await skillLink(path);
+    if (!readable.some((root) => within(root, candidate))) throw new ReadError("READ_PATH_DENIED");
+    const actual = await realpath(candidate);
+    if (!readable.some((root) => within(root, actual))) throw new ReadError("READ_PATH_DENIED");
     return actual;
   }
 
-  return [
-    createReadToolDefinition(run, {
-      operations: {
-        access: async (path) => { await checkRead(path); },
-        readFile: async (path) => readFile(await checkRead(path)),
+  const read = createReadToolDefinition(run, {
+    operations: {
+      access: async (path) => {
+        if (!(await stat(await checkRead(path))).isFile()) throw new ReadError("READ_NOT_A_FILE");
       },
-    }),
+      readFile: async (path) => readFile(await checkRead(path)),
+      detectImageMimeType: async (path) => detectSupportedImageMimeTypeFromFile(await checkRead(path)),
+    },
+  });
+
+  return [
+    {
+      ...read,
+      promptGuidelines: [
+        ...(read.promptGuidelines ?? []),
+        "For Skill resources, use the Skill path or a path relative to the Skill root, such as references/tools.md.",
+      ],
+      async execute(...args: Parameters<typeof read.execute>) {
+        try {
+          return await read.execute(...args);
+        } catch (error) {
+          let code: ReadErrorCode = "READ_FAILED";
+          if (args[2]?.aborted) code = "READ_ABORTED";
+          else if (error instanceof ReadError) code = error.code;
+          else if (error instanceof Error && "code" in error && ["ENOENT", "ENOTDIR"].includes(String(error.code))) {
+            code = "READ_NOT_FOUND";
+          }
+          const message = code === "READ_FAILED" && error instanceof Error ? error.message : readErrors[code];
+          return { content: [{ type: "text" as const, text: message }], details: { error_code: code }, isError: true };
+        }
+      },
+    },
     createWriteToolDefinition(run, {
       operations: {
         mkdir: async (dir) => {
