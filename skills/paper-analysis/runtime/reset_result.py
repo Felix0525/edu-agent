@@ -112,7 +112,7 @@ def normalize(raw,sizes,policy,registry,lines):
         except (ValueError,TypeError,KeyError) as exc:problem(f"{path}.text_refs",exc)
         if not isinstance(obj.get(key),str):problem(f"{path}.{key}","须为字符串或可解析的 text_refs")
 
-    obj=record(raw,"$",("subject","materials","input_images"))
+    obj=record(raw,"$",("subject","materials","input_images"),("question_groups",))
     subject=obj.get("subject")
     if not isinstance(subject,str) or subject not in paper.SUBJECTS:
         problem("subject","须为约定学科，无法判断时填「未知」")
@@ -211,7 +211,10 @@ def normalize(raw,sizes,policy,registry,lines):
                 result_answers.append(a)
             questions.append({**q,"answers":result_answers})
         input_images.append({**pg,"questions":questions})
-    result={"subject":subject,"materials":materials,"input_images":input_images}
+    question_groups = obj.get("question_groups", [])
+    for path, reason in paper.question_group_errors(question_groups, range(1, number + 1)):
+        problem(path, reason)
+    result={"subject":subject,"materials":materials,"input_images":input_images,"question_groups":question_groups}
     audit=[]
     if not issues:
         replacements,audit=split_shared_answer_regions(result)

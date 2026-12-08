@@ -75,6 +75,7 @@ def read_result(path):
     if not isinstance(materials, list):
         raise ValueError("materials 应为数组")
     return {"subject": result["subject"], "input_images": result["input_images"], "materials": materials,
+            "question_groups": result.get("question_groups", []),
             **({"option_banks": result["option_banks"]} if "option_banks" in result else {})}
 
 
@@ -191,6 +192,36 @@ def sibling_overlap_issues(questions, slot_records=None):
                         issues.setdefault(question["input_image_index"], []).append(message)
                 previous.append((index, box))
     return issues
+
+
+def question_group_errors(groups, question_ids):
+    if not isinstance(groups, list):
+        yield "question_groups", "须为数组"
+        return
+    seen = set()
+    for index, group in enumerate(groups):
+        path = f"question_groups[{index}]"
+        if not isinstance(group, dict) or set(group) != {"name", "question_ids"}:
+            yield path, "须为仅包含 name 和 question_ids 的对象"
+            continue
+        if not nonempty(group["name"]):
+            yield f"{path}.name", "须为非空字符串"
+        members = group["question_ids"]
+        if not isinstance(members, list) or not members:
+            yield f"{path}.question_ids", "须为非空数组"
+            continue
+        previous = 0
+        for position, question_id in enumerate(members):
+            field = f"{path}.question_ids[{position}]"
+            if type(question_id) is not int or question_id not in question_ids:
+                yield field, "须为全卷已有的主问题整数 ID"
+                continue
+            if question_id in seen:
+                yield field, f"题目 ID {question_id} 在分组中重复出现"
+            elif question_id < previous:
+                yield field, "组内题目 ID 须按卷面阅读顺序递增"
+            seen.add(question_id)
+            previous = question_id
 
 
 def validate(data, sizes, subject, materials=(), *, policy=DEFAULT_DELIVERY, business_checks=True,
@@ -1945,6 +1976,9 @@ def results(args):
             verified["export_inputs"]["ocr_evidence"] = [str(path.resolve()) for path in args.ocr_evidence]
         return verified
     fill_output_defaults(questions)
+    group_errors = list(question_group_errors(result["question_groups"], {q["id"] for q in questions}))
+    if group_errors:
+        raise ValueError("；".join(f"{path}：{reason}" for path, reason in group_errors))
     result_path = args.output.with_name("result.json")
     write_pair(args.output, render_result(result, images, args.title, policy=policy), result, result_path)
     answer_slots = [answer for q in questions for answer in q["answers"]]

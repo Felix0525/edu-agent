@@ -191,6 +191,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   const before = await skillVersion(paperSkill);
   let step = 0;
   const draft = {
+    question_groups: [{ name: "一、填空题", question_ids: [1] }],
     subject: "数学", materials: [], input_images: [{
       input_image_index: 1, questions: [{
         id: 1, input_image_index: 1, question_code: "1", question_stem: "1 + 1 = ___",
@@ -242,6 +243,8 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   assert.equal(response.statusCode, 200, response.body);
   const output = response.json();
   assert.equal(output.result.input_images[0].questions[0].answers[0].standard_answer, "2");
+  assert.deepEqual(output.result.question_groups, draft.question_groups);
+  assert.deepEqual(JSON.parse(await readFile(output.artifacts.json, "utf8")).question_groups, draft.question_groups);
   assert.equal(output.model_requests, 4);
   assert.equal(output.usage.totalTokens, 104);
   assert.match(await readFile(output.artifacts.html, "utf8"), /data:image\/jpeg;base64/);
