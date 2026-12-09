@@ -8,7 +8,7 @@ export async function createServer(config: Config = loadConfig(), logger: Fastif
   config = { ...config, runRoot: await resolveRunRoot(config.runRoot) };
   const model = await createModel(config);
   const app = Fastify({
-    logger, logController: new LogController({ disableRequestLogging: true }), bodyLimit: 16 * 1024 * 1024,
+    logger, logController: new LogController({ disableRequestLogging: true }), bodyLimit: 64 * 1024 * 1024,
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false, useDefaults: false } },
   });
   const active = new Set<AbortController>();

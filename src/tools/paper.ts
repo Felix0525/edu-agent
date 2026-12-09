@@ -31,7 +31,7 @@ export const paperInputSchema = {
       items: {
         type: "object", additionalProperties: false, required: ["data", "mime_type"],
         properties: {
-          data: { type: "string", minLength: 1, maxLength: 8 * 1024 * 1024 },
+          data: { type: "string", minLength: 1, maxLength: 10 * 1024 * 1024 },
           mime_type: { enum: ["image/jpeg", "image/png"] },
         },
       },

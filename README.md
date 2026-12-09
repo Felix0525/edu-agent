@@ -60,7 +60,7 @@ Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
   -TimeoutSec 1805
 ```
 
-`images` 为按页序排列的 JPEG 或 PNG，使用标准 Base64，直接传编码正文。每轮 1–24 张，整个 HTTP JSON 请求体上限 16 MiB。单张上限 3,200 万像素，整轮上限 1 亿像素。`instruction` 可省略。交付默认沿用现有 Python 工具配置，为 `advanced`，开启题干框和材料框。
+`images` 为按页序排列的 JPEG 或 PNG，使用标准 Base64，直接传编码正文。每轮 1–24 张，单张图片的 Base64 正文上限 10 MiB，整个 HTTP JSON 请求体上限 64 MiB。单张上限 3,200 万像素，整轮上限 1 亿像素。`instruction` 可省略。交付默认沿用现有 Python 工具配置，为 `advanced`，开启题干框和材料框。
 
 成功返回 `task_id`、`run_id`、`skill`、`status`、正式 `result` JSON、`digest`、`delivery_policy`、`model_requests`、`usage` 和 `artifacts`。工件路径是服务进程所在机器的绝对路径。HTML 报告嵌入原图，由工作目录保留。调用方可直接使用响应中的结构化 JSON。
 
@@ -102,7 +102,7 @@ payload["input"]["yolo"] = {
 - YOLO 每页以 `"0"`（括号）和 `"5"`（短横线）为类别键。每项使用原缓存的 `key` 和 `boxes`，其中 `key` 包含 `schema: 1`、`image_sha256`、`size` 和数值型 `category`。
 - `image_sha256` 对应上传前的原图字节，尺寸和坐标使用 EXIF 方向校正后的原图坐标系。原 Python 工具优先使用通过校验的缓存，空行和空框也可以命中。缺失或无效的页或类别按已配置的辅助接口补采。
 
-图片和缓存均计入同一个 16 MiB 请求体上限。
+图片和缓存均计入同一个 64 MiB 请求体上限。
 
 ## 目录
 
