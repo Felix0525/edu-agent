@@ -29,11 +29,13 @@ MEASUREMENT_SOURCES = {"horizontal_ink": "horizontal_ink", "line": "horizontal_i
                        "row_line": "horizontal_ink", "ruled_line": "horizontal_ink"}
 SCORE_POINT_TYPES = frozenset({"解答题", "作图题", "证明题", "图形题", "实验探究题", "问答题"})
 SOLUTION_NOTE_FIELDS = ("fallibility_error_analysis", "solve_thought")
+ESSAY_FIELDS = ("essay_genre", "essay_title")
+ESSAY_GENRES = ("记叙文", "想象文", "应用文", "不限文")
 SUBJECTS = ("数学", "语文", "英语", "物理", "化学", "地理", "生物", "历史", "政治", "科学", "未知")
 KNOWLEDGE_POINT_SUBJECTS = frozenset({"数学", "物理", "生物", "化学"})
 OCR_WINDOW_SIZE = 30
 MIN_ANSWER_HEIGHT_PX = 12
-ANSWER_TYPES = frozenset({"", "选择题", "填空题", "判断题", "听力题", "翻译题", "连线题", "简答题", "问答题", "开放题", "计算题", "证明题", "解答题", "作图题", "图形题", "实验探究题", "其他题型"})
+ANSWER_TYPES = frozenset({"", "选择题", "填空题", "判断题", "听力题", "翻译题", "连线题", "简答题", "问答题", "开放题", "作文题", "计算题", "证明题", "解答题", "作图题", "图形题", "实验探究题", "其他题型"})
 INK_ONLY_KINDS = frozenset({"horizontal_ink", "vertical_ink", "curved_ink", "row_line", "ruled_line", "short_line", "ink_row", "tilted_line"})
 
 
@@ -205,6 +207,26 @@ def sibling_overlap_issues(questions, slot_records=None):
     return issues
 
 
+def essay_errors(question):
+    """作文题的主问题和作答项题型一致，体裁和题目只填在主问题上。"""
+    is_essay = question.get("type") == "作文题"
+    answers = question.get("answers")
+    if isinstance(answers, list):
+        for index, answer in enumerate(answers):
+            if isinstance(answer, dict) and (answer.get("type") == "作文题") != is_essay:
+                yield f"answers[{index}].type", "作文题的主问题和作答项的 type 都须为「作文题」"
+    if not is_essay:
+        for field in ESSAY_FIELDS:
+            if field in question:
+                yield field, "仅作文题可填写此字段"
+        return
+    if question.get("essay_genre") not in ESSAY_GENRES:
+        yield "essay_genre", "作文体裁必填，只能选用" + "、".join(ESSAY_GENRES)
+    title = question.get("essay_title")
+    if not isinstance(title, str) or title.isspace():
+        yield "essay_title", "作文题目须为字符串，未指定题目时填空字符串"
+
+
 def question_group_errors(groups, question_ids):
     if not isinstance(groups, list):
         yield "question_groups", "须为数组"
@@ -266,6 +288,9 @@ def validate(data, sizes, subject, materials=(), *, policy=DEFAULT_DELIVERY, bus
                     or not isinstance(q["answers"], list)):
                 raise ValueError(f"题目结构无效：{q.get('id')}")
             check_score(q, f"题 {q['id']}")
+            if business_checks:
+                for field, reason in essay_errors(q):
+                    raise ValueError(f"题 {q['id']} 的 {field} {reason}")
             if policy is not None and not policy.question_boxes and q["question_parts"] != []:
                 raise ValueError(f"已关闭题干框，题 {q['id']} 的 question_parts 应为空数组")
             if q["question_parts"] != []:
@@ -732,6 +757,7 @@ def image_report(result, images):
                 "figure_parts": local_figures,
                 "answers": local, "answer_groups": groups, "linked_answers": links, "slot_count": len(q["answers"]),
                 "content_type": q.get("type"), "answer_types": [a["type"] for a in q["answers"]],
+                **{field: q[field] for field in ESSAY_FIELDS if field in q},
                 "score": q.get("score"), "answer_details": answer_details,
             })
     rows = [{"name": name, "layers": {"final": layers[page]}, "input_image_index": page} for page, name in enumerate(images, 1)]

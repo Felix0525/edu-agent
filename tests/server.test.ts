@@ -243,12 +243,78 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   assert.equal(response.statusCode, 200, response.body);
   const output = response.json();
   assert.equal(output.result.input_images[0].questions[0].answers[0].standard_answer, "2");
+  assert(!("essay_genre" in output.result.input_images[0].questions[0]));
+  assert(!("essay_title" in output.result.input_images[0].questions[0]));
   assert.deepEqual(output.result.question_groups, draft.question_groups);
   assert.deepEqual(JSON.parse(await readFile(output.artifacts.json, "utf8")).question_groups, draft.question_groups);
   assert.equal(output.model_requests, 4);
   assert.equal(output.usage.totalTokens, 104);
   assert.match(await readFile(output.artifacts.html, "utf8"), /data:image\/jpeg;base64/);
   assert.equal(await skillVersion(paperSkill), before);
+});
+
+test("essay questions and answers both return 作文题 with genre and title on the question", async (t) => {
+  const examples = [
+    ["记叙文", "那一次，我____", "请以《那一次，我____》为题写一篇记叙文。"],
+    ["想象文", "未来的家乡", "以《未来的家乡》为题写一篇想象作文。"],
+    ["应用文", "", "给朋友写一封信。"],
+    ["不限文", "", "以春天为话题，题目自拟，文体不限。"],
+  ];
+  const questions = examples.map(([essay_genre, essay_title, question_stem], i) => ({
+    id: i + 1, input_image_index: 1, question_code: String(i + 1), question_stem, question_parts: [],
+    type: "作文题", essay_genre, essay_title,
+    answers: [{
+      index: 1, input_image_index: 1, type: "作文题", answer_stem: question_stem, standard_answer: "",
+      answer_parts: [{ input_image_index: 1, bbox: [i * 10, 1, i * 10 + 9, 25] }],
+    }],
+  }));
+  const invalid = [
+    { ...questions[0], essay_genre: "议论文", answers: [{ ...questions[0].answers[0], type: "" }] },
+    { ...questions[1], essay_genre: undefined, essay_title: undefined },
+    { ...questions[2], essay_title: null, answers: [{ ...questions[2].answers[0], type: "开放题" }] },
+    { ...questions[3], type: undefined },
+  ];
+  const draft = "work/draft.json";
+  const writeDraft = (items: object[]): ToolCall => ["write", { path: draft, content: JSON.stringify({
+    subject: "语文", materials: [], input_images: [{ input_image_index: 1, questions: items }],
+  }) }];
+  const review = { input_images: [{ input_image_index: 1, coverage_evidence: "fixture" }] };
+  const steps: ToolCall[] = [
+    writeDraft(invalid), ["validate_draft", { draft }], ["export_final_result", { draft, review }],
+    writeDraft(questions), ["export_final_result", { draft, review }],
+  ];
+  let step = 0;
+  const { app } = await fixture(t, {}, (body, reply) => {
+    if (step === 2 || step === 3) {
+      const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+      assert.equal(report.status, "invalid");
+      assert.deepEqual(report.errors.map((error: { path: string }) => error.path), [
+        "questions[0].answers[0].type", "questions[0].essay_genre",
+        "questions[1].essay_genre", "questions[1].essay_title",
+        "questions[2].answers[0].type", "questions[2].essay_title",
+        "questions[3].answers[0].type", "questions[3].essay_genre", "questions[3].essay_title",
+      ].map(path => `input_images[0].${path}`));
+    }
+    sendSse(reply, step < steps.length ? [steps[step++]] : "done");
+  });
+  const response = await app.inject({
+    method: "POST", url, payload: { ...request, input: { ...request.input, question_boxes: false } },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  const { result, artifacts } = response.json();
+  assert.deepEqual(JSON.parse(await readFile(artifacts.json, "utf8")), result);
+  for (const [i, [genre, title, stem]] of examples.entries()) {
+    const question = result.input_images[0].questions[i];
+    assert.deepEqual([question.essay_genre, question.essay_title, question.question_stem], [genre, title, stem]);
+    assert.equal(question.type, "作文题");
+    assert.equal(question.answers.length, 1);
+    assert.equal(question.answers[0].type, "作文题");
+    assert.equal(question.answers[0].standard_answer, "");
+  }
+  const html = await readFile(artifacts.html, "utf8");
+  assert.match(html, /"answer_types":\s*\["作文题"\]/);
+  assert.match(html, /"essay_genre":\s*"想象文"/);
+  assert.match(html, /"essay_title":\s*"未来的家乡"/);
 });
 
 test("validation and export require 12 px for each answer part regardless of image height", async (t) => {

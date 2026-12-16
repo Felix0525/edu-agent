@@ -147,7 +147,7 @@ def normalize(raw,sizes,policy,registry,lines):
             qp=f"{path}.questions[{j}]"
             number+=1
             q=record(q,qp,("id","input_image_index","question_code","question_parts","answers"),
-                     ("question_stem","text_refs","score","figure_parts","type"))
+                     ("question_stem","text_refs","score","figure_parts","type",*paper.ESSAY_FIELDS))
             text(q,"question_stem",qp)
             if not paper.nonempty(q.get("question_stem")):problem(f"{qp}.question_stem","须有卷面题干")
             if type(q.get("id")) is not int or q["id"]!=number:problem(f"{qp}.id",f"须按全卷阅读顺序编号为 {number}")
@@ -163,6 +163,8 @@ def normalize(raw,sizes,policy,registry,lines):
             if q["question_parts"] and q["question_parts"][0]["input_image_index"]!=i:
                 problem(f"{qp}.question_parts[0].input_image_index","题干首分块须在题目起始原图")
             composition=q.get("type")=="作文题"
+            for field,reason in paper.essay_errors(q):
+                problem(f"{qp}.{field}",reason)
             raw_answers=q.get("answers")
             if composition and (not isinstance(raw_answers,list) or len(raw_answers)!=1):
                 actual=(str(len(raw_answers)) if isinstance(raw_answers,list)
@@ -191,7 +193,7 @@ def normalize(raw,sizes,policy,registry,lines):
                         if stem.strip() == "作答说明：":
                             problem(f"{ap}.answer_stem", "作答说明须包含卷面可确认的要求")
                 if composition:
-                    for key in ("type","answer_code","standard_answer","correct_rule","fallibility_error_analysis","solve_thought"):
+                    for key in ("answer_code","standard_answer","correct_rule","fallibility_error_analysis","solve_thought"):
                         if a.get(key)!="":problem(f"{ap}.{key}","作文作答位此字段须为空字符串")
                     for key in ("knowledge_points","choice_options","score_points"):
                         if a[key]!=[]:problem(f"{ap}.{key}","作文作答位此字段须为空数组")

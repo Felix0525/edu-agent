@@ -240,6 +240,8 @@ function render() {
     const kinds={choice_space:'选择括号',option_row:'整行选项',inline:'题内空位',ruled:'作答横线',grid:'表格或答题框',numbered_area:'独立编号答题区',free_space:'作答留白',shared:'共享答题区'};
     const status=[
       kinds[q.kind], q.content_type,
+      q.essay_genre && `作文体裁 ${q.essay_genre}`,
+      q.essay_title !== undefined && `作文题目 ${q.essay_title || '未指定'}`,
       q.answer_status==='no_visible_space'?'卷面无独立作答框':'',
       q.answer_status==='format_example'?'题面展示答题格式，实际要求在答题纸上作答':'',
       links.length?'作答位置在图 '+[...new Set(links.map(link=>link.input_image_index))].join('、'):'',

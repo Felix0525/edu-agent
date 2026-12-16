@@ -64,6 +64,8 @@ Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
 
 成功返回 `task_id`、`run_id`、`skill`、`status`、正式 `result` JSON、`digest`、`delivery_policy`、`model_requests`、`usage` 和 `artifacts`。工件路径是服务进程所在机器的绝对路径。HTML 报告嵌入原图，由工作目录保留。调用方可直接使用响应中的结构化 JSON。
 
+`result.input_images[].questions[]` 中的[作文题](skills/paper-analysis/references/output.md#作文题)在主问题的 `type` 和唯一作答项的 `answers[0].type` 中均直接返回 `"作文题"`。仅作文主问题另返回 `essay_genre`（记叙文、想象文、应用文、不限文四选一）和 `essay_title`（卷面指定的题目，半命题保留空缺，无唯一指定题目时为 `""`）。
+
 | HTTP 状态 | 意义 |
 | --- | --- |
 | 400、413 | 请求字段、图片或缓存图序无效，或请求体过大 |
