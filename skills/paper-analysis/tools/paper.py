@@ -32,6 +32,7 @@ SOLUTION_NOTE_FIELDS = ("fallibility_error_analysis", "solve_thought")
 SUBJECTS = ("数学", "语文", "英语", "物理", "化学", "地理", "生物", "历史", "政治", "科学", "未知")
 KNOWLEDGE_POINT_SUBJECTS = frozenset({"数学", "物理", "生物", "化学"})
 OCR_WINDOW_SIZE = 30
+MIN_ANSWER_HEIGHT_PX = 12
 ANSWER_TYPES = frozenset({"", "选择题", "填空题", "判断题", "听力题", "翻译题", "连线题", "简答题", "问答题", "开放题", "计算题", "证明题", "解答题", "作图题", "图形题", "实验探究题", "其他题型"})
 INK_ONLY_KINDS = frozenset({"horizontal_ink", "vertical_ink", "curved_ink", "row_line", "ruled_line", "short_line", "ink_row", "tilted_line"})
 
@@ -110,6 +111,16 @@ def check_parts(parts, sizes, input_image_index=None):
         if (type(index) is not int or index not in sizes or (input_image_index is not None and index != input_image_index)
                 or not frame(part["bbox"], sizes[index])):
             raise ValueError(f"分块页或坐标无效：{part}")
+
+
+def answer_height_error(part):
+    """按原图像素检查作答框高度，保留模型给出的坐标。"""
+    image = part["input_image_index"]
+    height = part["bbox"][3] - part["bbox"][1]
+    if height < MIN_ANSWER_HEIGHT_PX:
+        return (f"在原图 {image} 的作答框高度为 {height} px，最低为 {MIN_ANSWER_HEIGHT_PX} px。"
+                "请对照原图重新定位完整作答区，横线填空须包含横线上方约一个正文字高的书写空间。")
+    return None
 
 
 def check_score(entry, label):
@@ -287,7 +298,9 @@ def validate(data, sizes, subject, materials=(), *, policy=DEFAULT_DELIVERY, bus
                 expected_page = parts[0]["input_image_index"] if parts else q["input_image_index"]
                 if type(answer["input_image_index"]) is not int or answer["input_image_index"] != expected_page:
                     raise ValueError("作答位页码须等于首分块页码，无分块时使用所属题目页码")
-                for part in parts:
+                for part_index, part in enumerate(parts):
+                    if business_checks and (reason := answer_height_error(part)):
+                        raise ValueError(f"{label} answer_parts[{part_index}] {reason}")
                     key = (part["input_image_index"], tuple(part["bbox"]))
                     if key in used and (not allow_shared_answers or used[key] == label):
                         raise ValueError(f"重复使用作答实框：{used[key]} 与 {label} · {part}")

@@ -225,7 +225,7 @@ input/
 {"draft":"work/draft.json","plan":[{"mode":"compare","input_image_index":1,"region":[100,200,900,450]}],"images":"marked","max_images":1}
 ```
 
-草稿存在错误时先按返回的字段路径修正，再按需看叠图。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
+草稿存在错误时先按返回的字段路径修正，再按需看叠图。返回 `details` 时读取完整错误清单，使用 `patch_draft` 时一次修正整份草稿的错误。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
 
 #### `export_final_result`
 

@@ -30,7 +30,7 @@ RUN apt-get update \
     && python3 -m venv /opt/venv \
     && python -m pip install --index-url "$PIP_INDEX_URL" --no-cache-dir --only-binary=:all: -r /tmp/edu-agent-requirements.txt \
     && python -m pip check \
-    && python -c "import cv2, numpy, PIL; print(cv2.__version__, numpy.__version__, PIL.__version__)" \
+    && python -c "import cv2, numpy, PIL, scipy; from scipy.optimize import linear_sum_assignment; print(cv2.__version__, numpy.__version__, PIL.__version__, scipy.__version__)" \
     && rm /tmp/edu-agent-requirements.txt
 
 COPY package.json ./

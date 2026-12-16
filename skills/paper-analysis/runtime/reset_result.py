@@ -54,14 +54,14 @@ def normalize(raw,sizes,policy,registry,lines):
             return []
         return value
 
-    def parts(value,path,answer=False):
+    def parts(value,path,answer_key=None):
         """解析来源证据并检查显式声明与来源坐标一致。"""
         result=[]
         for index,part in enumerate(sequence(value,path)):
             field=f"{path}[{index}]"
             try:
                 if not isinstance(part,dict):raise ValueError("坐标分块须为对象")
-                binding = resolve_model_part(part, registry, sizes, answer_slot=answer)
+                binding = resolve_model_part(part, registry, sizes, answer_slot=answer_key is not None)
                 if binding is not None:
                     image=binding["input_image_index"]
                     bbox=binding["bbox"]
@@ -78,7 +78,11 @@ def normalize(raw,sizes,policy,registry,lines):
                     if not paper.frame(bbox,sizes[image]):
                         problem(f"{field}.bbox",f"须为输入原图 {image} 尺寸内的整数像素框")
                         continue
-                result.append({"input_image_index":image,"bbox":bbox})
+                resolved = {"input_image_index":image,"bbox":bbox}
+                if answer_key is not None and (reason := paper.answer_height_error(resolved)):
+                    qid, slot = answer_key
+                    problem(f"{field}.bbox", f"题 {qid} 第 {slot} 个作答位{reason}")
+                result.append(resolved)
             except (ValueError,TypeError,KeyError) as exc:
                 problem(field,exc)
         return result
@@ -201,7 +205,7 @@ def normalize(raw,sizes,policy,registry,lines):
                 if any(not isinstance(ref,str) or ref not in ids for ref in refs):
                     problem(f"{ap}.material_ids","含未登记材料 ID")
                 elif len(set(refs))!=len(refs):problem(f"{ap}.material_ids","材料 ID 重复")
-                a["answer_parts"]=parts(a.get("answer_parts"),f"{ap}.answer_parts",True)
+                a["answer_parts"]=parts(a.get("answer_parts"),f"{ap}.answer_parts",answer_key=(number,k))
                 expected=a["answer_parts"][0]["input_image_index"] if a["answer_parts"] else i
                 if type(a.get("input_image_index")) is not int or a["input_image_index"]!=expected:
                     problem(f"{ap}.input_image_index",f"须为首分块原图页码，无框取题干页码，本项为 {expected}")

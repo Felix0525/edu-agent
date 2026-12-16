@@ -198,7 +198,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
         question_parts: [],
         answers: [{
           index: 1, input_image_index: 1, type: "填空题", answer_stem: "1 + 1 = 【第1作答位】",
-          standard_answer: "2", answer_parts: [{ input_image_index: 1, bbox: [1, 1, 15, 10] }],
+          standard_answer: "2", answer_parts: [{ input_image_index: 1, bbox: [1, 1, 15, 13] }],
         }],
       }],
     }],
@@ -249,6 +249,59 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   assert.equal(output.usage.totalTokens, 104);
   assert.match(await readFile(output.artifacts.html, "utf8"), /data:image\/jpeg;base64/);
   assert.equal(await skillVersion(paperSkill), before);
+});
+
+test("validation and export require 12 px for each answer part regardless of image height", async (t) => {
+  // Both the 40×40 and the 40×1754 image use the same threshold.
+  const tall = "iVBORw0KGgoAAAANSUhEUgAAACgAAAbaAQAAAACfDwjoAAAAKUlEQVR4nO3EMQ0AAAwDoPo33WY2FjhIT2zbtm3btm3btm3btm3btl88t/8hvfSaVH8AAAAASUVORK5CYII=";
+  const first = { input_image_index: 1, bbox: [1, 20, 30, 31] };
+  const second = { input_image_index: 2, bbox: [1, 99, 30, 110] };
+  const corrected = [
+    { input_image_index: 1, bbox: [1, 19, 30, 31] },
+    { input_image_index: 2, bbox: [1, 98, 30, 110] },
+  ];
+  const draft = "work/draft.json";
+  const content = JSON.stringify({
+    subject: "英语", materials: [], input_images: [{
+      input_image_index: 1, questions: [{
+        id: 1, input_image_index: 1, question_code: "1", question_stem: "Fill in the blank.",
+        question_parts: [{ input_image_index: 1, bbox: [1, 1, 30, 10] }],
+        figure_parts: [{ input_image_index: 2, bbox: [1, 10, 30, 11] }],
+        answers: [{
+          index: 1, input_image_index: 1, type: "填空题", answer_stem: "Fill in the blank.",
+          standard_answer: "a word", answer_parts: [first, second],
+        }],
+      }],
+    }, { input_image_index: 2, questions: [] }],
+  });
+  const review = { input_images: [1, 2].map(input_image_index => ({ input_image_index, coverage_evidence: "fixture" })) };
+  const steps: ToolCall[] = [
+    ["write", { path: draft, content }],
+    ["validate_draft", { draft }],
+    ["export_final_result", { draft, review }],
+    ["patch_draft", { draft, updates: [{ question_id: 1, answer_index: 1, fields: { answer_parts: corrected } }] }],
+    ["export_final_result", { draft, review }],
+  ];
+  let step = 0;
+  const { app } = await fixture(t, {}, (body, reply) => {
+    if (step === 2 || step === 3) {
+      const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+      assert.equal(report.status, "invalid");
+      assert.equal(report.errors.length, 2);
+      for (const [index, error] of report.errors.entries()) {
+        assert.equal(error.path, `input_images[0].questions[0].answers[0].answer_parts[${index}].bbox`);
+        assert.match(error.reason, /11 px.*12 px/);
+      }
+    }
+    sendSse(reply, step < steps.length ? [steps[step++]] : "done");
+  });
+  const response = await app.inject({
+    method: "POST", url, payload: { ...request, input: {
+      images: [...request.input.images, { mime_type: "image/png", data: tall }],
+    } },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json().result.input_images[0].questions[0].answers[0].answer_parts, corrected);
 });
 
 test("concurrent same-task runs isolate sessions and work directories and reject excess runs", async (t) => {
