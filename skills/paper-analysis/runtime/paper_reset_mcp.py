@@ -86,7 +86,8 @@ def patch_fields(card_mode, has_answers):
     """按本轮图片角色开放可修改字段，校验和导出仍核对完整草稿。"""
     fields = PATCH_FIELDS.copy()
     if card_mode:
-        fields.update(answer_position_type={"enum": list(POSITION_TYPES)}, option_codes=array(STRING))
+        fields.update(answer_position_type={"enum": list(POSITION_TYPES)}, option_codes=array(STRING),
+                      answer_location_desc={**STRING, "minLength": 1, "description": "仅用卡上可见信息独立描述本项作答位置"})
     if has_answers:
         fields["answer_source"] = review_record({
             "status": {"enum": list(SOURCE_STATUSES)}, "answer_image_indices": array(INPUT_INDEX),

@@ -196,7 +196,7 @@ input/
 
 可改字段为 `answer_stem`、`type`、`standard_answer`、`correct_rule`、`fallibility_error_analysis`、`solve_thought`（字符串），`score`（数字或 `null`），以及 `answer_parts`、`choice_options`、`knowledge_points`、`score_points`、`material_ids`（数组）。字段内容沿用[输出约定](./output.md)。
 
-答题卡模式还可修改 `answer_position_type` 和 `option_codes`。有答案卷时，非作文项可整体替换 [`answer_source`](answer-images.md)。重读原图确认转录有误时，在同一次更新里同步修正 `raw_answer` 和 `standard_answer`，复核相关评阅字段。
+答题卡模式还可修改 `answer_position_type`、`option_codes` 和 `answer_location_desc`（非空字符串）。调整作答框时，同步核对位置描述。有答案卷时，非作文项可整体替换 [`answer_source`](answer-images.md)。重读原图确认转录有误时，在同一次更新里同步修正 `raw_answer` 和 `standard_answer`，复核相关评阅字段。
 
 以下为无答案卷时同时修改题目 ID 42 的答案和题目 ID 57 的作答框的示例。
 

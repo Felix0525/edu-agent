@@ -178,13 +178,15 @@ def normalize(raw,sizes,policy,registry,lines,*,card_mode=False,answer_page_coun
             result_answers=[]
             required = ["index", "input_image_index", "type", "answer_stem", "standard_answer", "answer_parts"]
             if card_mode:
-                required.extend(("answer_position_type", "option_codes"))
+                required.extend(("answer_position_type", "option_codes", "answer_location_desc"))
             if answer_page_count and not composition:
                 required.append("answer_source")
             for k,a in enumerate(sequence(raw_answers,f"{qp}.answers"),1):
                 ap=f"{qp}.answers[{k-1}]"
                 a={**ANSWER_DEFAULTS,**record(a,ap,required,ANSWER_DEFAULTS)}
                 if card_mode:
+                    if "answer_location_desc" in a and not paper.nonempty(a["answer_location_desc"]):
+                        problem(f"{ap}.answer_location_desc", "须用非空字符串描述该项在答题卡上的实际位置")
                     try:
                         check_card_position(a)
                     except ValueError as exc:

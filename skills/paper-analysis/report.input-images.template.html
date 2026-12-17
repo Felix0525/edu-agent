@@ -106,6 +106,7 @@ function showAnswer(parent, slot, questionIndex) {
     add(details,'dd',value);
   };
   entry('作答题文',slot.answer_stem);
+  entry('作答位置',slot.answer_location_desc);
   entry('作答形式',positionLabels[slot.answer_position_type]);
   entry('填涂编号',slot.option_codes?.join('、'));
   entry('选项',slot.choice_options?.map(option=>`${option.code} ${option.content||'（图形）'}`).join('\n'));

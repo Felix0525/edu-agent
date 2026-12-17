@@ -10,7 +10,7 @@ description: 结合试卷、可选答题卡和答案卷提取题目、材料及�
 ## 先区分输入
 
 - `paper_images` 是必填试卷，提供题干、材料、选项和设问。没有答题卡时，直接在试卷上提题和定位。
-- 有非空 `question_card_images` 时，先读[答题卡规则](references/question-card.md)。按卡上的作答任务建题、归页、分组和定位，用试卷补题意。每个作答项填写 `answer_position_type` 和 `option_codes`，共用大区保留整框。普通模式不写这两个字段。
+- 有非空 `question_card_images` 时，先读[答题卡规则](references/question-card.md)。按卡上的作答任务建题、归页、分组和定位，用试卷补题意。每个作答项填写 `answer_position_type`、`option_codes` 和 `answer_location_desc`。凭卡面印刷标记独立描述该项位置，题文另填 `answer_stem`。共用大区保留整框。普通模式不写这三个字段。
 - 有非空 `answer_images` 时，先读[答案卷规则](references/answer-images.md)。逐项匹配答案，每个非作文草稿作答项都写 `answer_source`。无答案卷时不写。
 - 下文所称「原图」指本轮用于定位的图，即 `input/image/` 下的答题卡或普通模式的试卷。只有原图参与 `input_images`、`input_image_index`、坐标、辅助证据、叠图和逐图覆盖复核。各组图片独立从 1 编号，按组查看随请求附上的图片。放大答案卷或答题卡模式下的试卷时，用 `read_reference_image`。
 

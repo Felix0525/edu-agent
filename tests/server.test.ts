@@ -224,6 +224,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       const prompt = JSON.stringify(body.messages.find(m => m.role === "user")?.content);
       assert.match(prompt, /手写.*只辅助定位/);
       assert.match(prompt, /没有答案卷.*自主求解/);
+      assert(!JSON.stringify(body.tools.find(t => t.function.name === "patch_draft")).includes("answer_location_desc"));
       assert(!body.tools.some(({ function: f }) => f.name === "read_reference_image"));
       assert(!body.tools.some(({ function: f }) => /^(bash|powershell|edit)$/.test(f.name)));
       const reader = body.tools.find(({ function: f }) => f.name === "read_image");
@@ -254,6 +255,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   assert.equal(response.statusCode, 200, response.body);
   const output = response.json();
   assert.equal(output.result.input_images[0].questions[0].answers[0].standard_answer, "2");
+  assert(!("answer_location_desc" in output.result.input_images[0].questions[0].answers[0]));
   assert(!("essay_genre" in output.result.input_images[0].questions[0]));
   assert(!("essay_title" in output.result.input_images[0].questions[0]));
   assert.deepEqual(output.result.question_groups, draft.question_groups);
@@ -447,9 +449,11 @@ for (const withKey of [false, true]) {
   test("card-only geometry, caches, shared slots and report, answer_images=" + withKey, async (t) => {
     const draft = "work/draft.json";
     const part = { input_image_index: 1, bbox: [1, 1, 39, 39] };
+    const location = "右栏第24题号下方至栏底的整块解答区";
     const answers = [1, 2].map(index => ({
       index, input_image_index: 1, type: "填空题", answer_stem: "小问" + index,
       answer_position_type: "large_answer_area", option_codes: [], material_ids: ["M1"],
+      answer_location_desc: index === 1 ? location : "左栏第24题解答区",
       standard_answer: String(index), answer_parts: [part],
       ...(withKey ? { answer_source: { status: "matched", answer_image_indices: [1],
         raw_answer: String(index), evidence: "第24题小问" + index } } : {}),
@@ -475,6 +479,9 @@ for (const withKey of [false, true]) {
       ["export_final_result", { draft, review: { input_images: review.input_images } }],
     ];
     if (withKey) steps.push(["read_reference_image", { role: "answer", page: 1, zoom: 2 }]);
+    steps.push(["patch_draft", { draft, updates: [
+      { question_id: 1, answer_index: 2, fields: { answer_location_desc: location } },
+    ] }]);
     steps.push(["export_final_result", { draft, review }]);
     let step = 0;
     const { app, runRoot } = await fixture(t, {}, (body, reply) => {
@@ -483,6 +490,7 @@ for (const withKey of [false, true]) {
         const initial = body.messages.find(m => m.role === "user")?.content;
         assert(Array.isArray(initial));
         assert.match(JSON.stringify(initial), /唯一定位图为答题卡/);
+        assert.match(JSON.stringify(initial), /answer_location_desc/);
         const attached = initial.filter(b => b.type === "image_url").map(b => b.image_url?.url);
         assert.deepEqual(attached, [tall, tall, png, ...(withKey ? [png] : [])].map(v => "data:image/png;base64," + v));
       } else if (step === 1) {
@@ -496,6 +504,8 @@ for (const withKey of [false, true]) {
         const report = JSON.parse(String(last));
         assert.equal(report.status, "invalid");
         assert.match(report.errors[0].path, step === 4 ? /bbox/ : /shared_areas/);
+      } else if (step === steps.length - 1) {
+        assert.equal(JSON.parse(String(last)).status, "patched");
       }
       sendSse(reply, step < steps.length ? [steps[step++]] : "done");
     });
@@ -521,6 +531,8 @@ for (const withKey of [false, true]) {
     for (const answer of question.answers) {
       assert.deepEqual(answer.answer_parts, [part]);
       assert.equal(answer.answer_position_type, "large_answer_area");
+      assert.equal(answer.answer_location_desc, location);
+      assert.equal(answer.answer_stem, "小问" + answer.index);
       assert(!("answer_source" in answer));
     }
     const root = join(runRoot, request.task_id, run_id, "input");
@@ -528,6 +540,8 @@ for (const withKey of [false, true]) {
     assert.equal((await readFile(join(root, "paper", "000001.png"))).toString("base64"), tall);
     const html = await readFile(artifacts.html, "utf8");
     assert.match(html, /答题卡分析/);
+    assert(html.includes(location));
+    assert.match(html, /作答位置/);
     assert.equal(html.match(/data:image\/jpeg;base64,/g)?.length, 2);
   });
 }
@@ -684,6 +698,7 @@ test("filled card choices need real boxes, printed codes and a consistent answer
   const slot = {
     input_image_index: 1, index: 1, type: "选择题", answer_stem: "选出正确项",
     answer_position_type: "answer_sheet_option", option_codes: ["A", "B", "C", "D"],
+    answer_location_desc: "左栏第1题号右侧的 A、B、C、D 整组选项框",
     choice_options: ["A", "B"].map(code => ({ code, content: "试卷选项" + code })),
     answer_parts: [card], standard_answer: "B",
     answer_source: { status: "matched", answer_image_indices: [1], raw_answer: "B", evidence: "答案表第1题" },
@@ -693,6 +708,9 @@ test("filled card choices need real boxes, printed codes and a consistent answer
     [{ option_codes: [] }, /填涂区/],
     [{ option_codes: ["A", "A"] }, /不重复/],
     [{ answer_parts: [] }, /填涂区域/],
+    [{ answer_location_desc: undefined }, /缺少字段/],
+    [{ answer_location_desc: "  " }, /非空字符串/],
+    [{ answer_location_desc: 1 }, /非空字符串/],
     [{ answer_source: undefined }, /缺少字段/],
     [{ standard_answer: "A" }, /raw_answer/],
     [{}],
@@ -722,6 +740,7 @@ test("filled card choices need real boxes, printed codes and a consistent answer
   assert.equal(response.statusCode, 200, response.body);
   const answer = response.json().result.input_images[0].questions[0].answers[0];
   assert.deepEqual(answer.option_codes, slot.option_codes);
+  assert.equal(answer.answer_location_desc, slot.answer_location_desc);
   assert.deepEqual(answer.choice_options, slot.choice_options);
   assert.deepEqual(answer.answer_parts, [card]);
 });

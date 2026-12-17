@@ -12,7 +12,7 @@
 
 按本文件的结果结构将草稿写到本轮 `work/draft.json`。按实际需要一次写完或分段整理，保持文件是完整 JSON。
 
-- 仅在[答题卡模式](question-card.md)下，每个 `answer` 必填 `answer_position_type` 和 `option_codes`，正式结果包含这两个字段。
+- 仅在[答题卡模式](question-card.md)下，每个 `answer` 必填 `answer_position_type`、`option_codes` 和 `answer_location_desc`，正式结果包含这三个字段。[作答位置描述](question-card.md#作答位置描述)是独立描述卡面位置的非空字符串，与 `answer_stem` 分开填写。
 - 仅在有[答案卷](answer-images.md)时，每个非作文 `answer` 必填 `answer_source`，该字段仅用于草稿核查。两个条件独立判断，均满足时同时填写。
 
 增删题目、作答项或材料时，直接编辑草稿。已有作答项的字段用 `patch_draft` 修订。已确认题目归错原图时，用 `move_draft_questions` 移动。调用方式见[工具手册](./tools.md)。

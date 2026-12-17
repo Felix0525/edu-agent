@@ -72,7 +72,9 @@ Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
 
 三组各自按页序传入 JPEG 或 PNG，无需逐页对应。可选组传 `[]` 等同省略。每张使用标准 Base64 正文，上限 10 MiB、3,200 万像素。三组合计最多 1 亿像素，整个 HTTP JSON 请求体含缓存上限 64 MiB。`instruction` 可省略。默认交付档位为 `advanced`，开启题干框和材料框。
 
-每轮只有一组定位图。答题卡模式使用 `question_card_images`，普通模式使用 `paper_images`。`result.input_images`、所有 `input_image_index`、全部框、HTML 叠图及辅助证据都使用这组图片的页序和校正方向后的像素坐标。图序从 1 开始。卡上未印的题干、材料和题图保留可提取的语义，对应框填 `[]`。答题卡模式下，每个作答项包含 `answer_position_type` 和 `option_codes`，大区内多个独立小问可共用同一个实框。
+每轮只有一组定位图。答题卡模式使用 `question_card_images`，普通模式使用 `paper_images`。`result.input_images`、所有 `input_image_index`、全部框、HTML 叠图及辅助证据都使用这组图片的页序和校正方向后的像素坐标。图序从 1 开始。卡上未印的题干、材料和题图保留可提取的语义，对应框填 `[]`。
+
+答题卡模式下，每个作答项包含作答形式 `answer_position_type`、填涂编号 `option_codes` 和位置描述 `answer_location_desc`。位置描述是非空字符串，例如「左栏填空题第 13（1）题，印刷逗号右侧的横线」。题文单独写入 `answer_stem`。多个小问共用同一大区时，可以共用完整作答框和位置描述。
 
 两种模式下，试卷和答题卡上的手写、填涂只辅助定位。需要采用教师手写答案时，将该图放入 `answer_images`，允许同一图片同时用于试卷和答案卷。答案卷明确命中时忠实取答，缺卷或明确缺答时按题意求解。复核后仍模糊或相互冲突的答案留空。作文题的标准答案留空。先确定答案再生成评阅字段，依据不足的说明留空。
 

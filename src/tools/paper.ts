@@ -174,7 +174,8 @@ export async function preparePaper(python: string, run: string, skill: string, i
       ...segments,
       cards.length
         ? "答题卡模式。先读 references/question-card.md。按卡上的任务建题并定位，结合试卷确认题意与作答项。"
-          + "唯一定位图为答题卡，试卷独有的题干、材料和题图的框填 []。每个 answer 填 answer_position_type 和 option_codes。"
+          + "唯一定位图为答题卡，试卷独有的题干、材料和题图的框填 []。每个 answer 填 answer_position_type、option_codes 和 answer_location_desc。"
+          + "位置描述须能凭卡上可见的栏目、题号或印刷文字及作答形式独立找到对应位置，与 answer_stem 分开。"
         : "普通模式。唯一定位图为试卷。",
       "input_images、input_image_index、正式坐标及辅助证据只对应 input/image/ 的定位图，按组内图序填写。"
         + "试卷和答题卡上的手写、填涂及其 OCR 文字只辅助定位，绝不作为答案或解题依据。",
