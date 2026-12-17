@@ -13,10 +13,11 @@ import { paperSkill } from "../src/tools/paper.js";
 import { skillVersion } from "../src/agent/workspace.js";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAIAAAADnC86AAAATElEQVR4nO3NsQHAMAzDMIf//+yu0QPMUOEBnN2dF3iyTmMRZnZrrMGrUmMNXpUaa/Cq1FiDV6XGGrwqNdbgVamxBq9KjTV41fw8/gCD6wNNCJl4CAAAAABJRU5ErkJggg==";
+const tall = "iVBORw0KGgoAAAANSUhEUgAAACgAAAbaAQAAAACfDwjoAAAAKUlEQVR4nO3EMQ0AAAwDoPo33WY2FjhIT2zbtm3btm3btm3btm3btl88t/8hvfSaVH8AAAAASUVORK5CYII=";
 const request = {
   task_id: "same-task",
   skill: "paper-analysis",
-  input: { images: [{ mime_type: "image/png", data: png }], instruction: "fixture A" },
+  input: { paper_images: [{ mime_type: "image/png", data: png }], instruction: "fixture A" },
 };
 const url = "/api/v1/paper-analysis/run";
 const usage = { prompt_tokens: 19, completion_tokens: 7, total_tokens: 26 };
@@ -98,12 +99,18 @@ test("health, request validation and missing model configuration", async (t) => 
     { ...request, task_id: "../unsafe" },
     { ...request, task_id: "CON" },
     { ...request, skill: "unknown-skill" },
-    { ...request, input: { images: [] } },
+    { ...request, input: { images: request.input.paper_images } },
+    { ...request, input: { ...request.input, images: request.input.paper_images } },
+    { ...request, input: { paper_images: [], question_card_images: request.input.paper_images } },
+    { ...request, input: { ...request.input, answer_images: null } },
+    { ...request, input: { ...request.input, question_card_images: [{ data: png, mime_type: "image/gif" }] } },
     { ...request, input: { ...request.input, question_boxes: "false" } },
     { ...request, input: { ...request.input, mineru: { "0": {} } } },
     { ...request, input: { ...request.input, yolo: { "1": { "7": {} } } } },
   ]) assert.equal((await app.inject({ method: "POST", url, payload })).statusCode, 400);
   assert.equal((await app.inject({ method: "POST", url, payload: request })).statusCode, 503);
+  const input = { ...request.input, question_card_images: [], answer_images: [] };
+  assert.equal((await app.inject({ method: "POST", url, payload: { ...request, input } })).statusCode, 503);
 });
 
 test("preloaded MinerU and YOLO caches are reused by page and invalid entries fall back individually", async (t) => {
@@ -163,7 +170,7 @@ test("preloaded MinerU and YOLO caches are reused by page and invalid entries fa
     method: "POST", url,
     payload: {
       ...request, input: {
-        ...request.input, images: [...request.input.images, ...request.input.images],
+        ...request.input, paper_images: [...request.input.paper_images, ...request.input.paper_images],
         mineru: { "1": mineru, "2": { ...mineru, image_sha256: "0".repeat(64) } },
         yolo: {
           "1": { "0": brackets, "5": underlines },
@@ -214,6 +221,10 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       assert.match(String(system), /<name>paper-analysis<\/name>/);
       assert.equal(String(system).match(/<name>/g)?.length, 1);
       assert(images.some(({ image_url }) => image_url?.url === `data:image/png;base64,${png}`));
+      const prompt = JSON.stringify(body.messages.find(m => m.role === "user")?.content);
+      assert.match(prompt, /手写.*只辅助定位/);
+      assert.match(prompt, /没有答案卷.*自主求解/);
+      assert(!body.tools.some(({ function: f }) => f.name === "read_reference_image"));
       assert(!body.tools.some(({ function: f }) => /^(bash|powershell|edit)$/.test(f.name)));
       const reader = body.tools.find(({ function: f }) => f.name === "read_image");
       assert(reader);
@@ -319,7 +330,6 @@ test("essay questions and answers both return 作文题 with genre and title on 
 
 test("validation and export require 12 px for each answer part regardless of image height", async (t) => {
   // Both the 40×40 and the 40×1754 image use the same threshold.
-  const tall = "iVBORw0KGgoAAAANSUhEUgAAACgAAAbaAQAAAACfDwjoAAAAKUlEQVR4nO3EMQ0AAAwDoPo33WY2FjhIT2zbtm3btm3btm3btm3btl88t/8hvfSaVH8AAAAASUVORK5CYII=";
   const first = { input_image_index: 1, bbox: [1, 20, 30, 31] };
   const second = { input_image_index: 2, bbox: [1, 99, 30, 110] };
   const corrected = [
@@ -363,12 +373,164 @@ test("validation and export require 12 px for each answer part regardless of ima
   });
   const response = await app.inject({
     method: "POST", url, payload: { ...request, input: {
-      images: [...request.input.images, { mime_type: "image/png", data: tall }],
+      paper_images: [...request.input.paper_images, { mime_type: "image/png", data: tall }],
     } },
   });
   assert.equal(response.statusCode, 200, response.body);
   assert.deepEqual(response.json().result.input_images[0].questions[0].answers[0].answer_parts, corrected);
 });
+
+test("answer sheets preserve verified transcriptions and enforce per-slot fallback and missing evidence", async (t) => {
+  const draft = "work/draft.json";
+  const source = (status: string, pages: number[], raw_answer: string) => ({
+    status, answer_image_indices: pages, raw_answer, evidence: "按栏目及印刷空号逐项核对",
+  });
+  const sources = [
+    source("matched", [1, 2], "E"), source("not_found", [], ""),
+    source("unclear", [2], "B?"), source("conflict", [1, 2], "A 或 B"),
+  ];
+  const answers = sources.map((answer_source, i) => ({
+    index: i + 1, input_image_index: 1, answer_source, standard_answer: ["E", "B", "", ""][i],
+    type: "选择题", answer_stem: "第" + (i + 1) + "空选字母",
+    choice_options: ["A", "B"].map(code => ({ code, content: code })),
+    answer_parts: [{ input_image_index: 1, bbox: [0, 20 * i, 30, 20 * i + 16] }],
+  }));
+  const content = JSON.stringify({
+    subject: "英语", materials: [], input_images: [{ input_image_index: 1, questions: [{
+      id: 1, question_code: "I", question_stem: "选字母", input_image_index: 1,
+      question_parts: [], answers,
+    }] }],
+  });
+  const review = {
+    input_images: [{ input_image_index: 1, coverage_evidence: "四空均在试卷上" }],
+    missing_answer_evidence: [3, 4].map(answer_index => ({ question_id: 1, answer_index, evidence: "复核仍不确定" })),
+  };
+  const change = (answer_index: number, fields: object): ToolCall =>
+    ["patch_draft", { draft, updates: [{ question_id: 1, answer_index, fields }] }];
+  const steps: ToolCall[] = [
+    ["write", { path: draft, content }],
+    change(1, { standard_answer: "A" }),
+    change(1, { answer_source: source("matched", [3], "E") }),
+    change(2, { standard_answer: "E" }),
+    change(3, { standard_answer: "B" }),
+    change(4, { standard_answer: "A" }),
+    change(2, { choice_options: [] }),
+    ["export_final_result", { draft, review }],
+  ];
+  let step = 0;
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+    if (step >= 2 && step <= 7) {
+      const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+      assert.equal(report.status, "invalid");
+      assert.match(report.errors[0].reason, [/raw_answer/, /页码/, /选项代码/, /须留空/, /须留空/, /缺少印刷选项/][step - 2]);
+    }
+    sendSse(reply, step < steps.length ? [steps[step++]] : "done");
+  });
+  const input = {
+    paper_images: [{ mime_type: "image/png", data: tall }], question_card_images: [],
+    answer_images: [...request.input.paper_images, ...request.input.paper_images], question_boxes: false,
+  };
+  const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+  assert.equal(response.statusCode, 200, response.body);
+  const { result, artifacts, run_id, digest } = response.json();
+  const slots = result.input_images[0].questions[0].answers;
+  assert.deepEqual(slots.map((a: { standard_answer: string }) => a.standard_answer), ["E", "B", "", ""]);
+  assert(!JSON.stringify(result).includes("answer_source"));
+  assert.deepEqual(JSON.parse(await readFile(artifacts.json, "utf8")), result);
+  const log = JSON.parse(await readFile(join(runRoot, request.task_id, run_id, "work", "answer_sources.json"), "utf8"));
+  assert.equal(log.digest, digest);
+  assert.deepEqual(log.answers.map((a: { source: string }) => a.source), ["answer_image", "model", "missing", "missing"]);
+  assert.deepEqual(log.answers[0].answer_image_indices, [1, 2]);
+});
+
+for (const withKey of [false, true]) {
+  test("card-only geometry, caches, shared slots and report, answer_images=" + withKey, async (t) => {
+    const draft = "work/draft.json";
+    const part = { input_image_index: 1, bbox: [1, 1, 39, 39] };
+    const answers = [1, 2].map(index => ({
+      index, input_image_index: 1, type: "填空题", answer_stem: "小问" + index,
+      answer_position_type: "large_answer_area", option_codes: [], material_ids: ["M1"],
+      standard_answer: String(index), answer_parts: [part],
+      ...(withKey ? { answer_source: { status: "matched", answer_image_indices: [1],
+        raw_answer: String(index), evidence: "第24题小问" + index } } : {}),
+    }));
+    const content = JSON.stringify({
+      subject: "数学", materials: [{ id: "M1", content: "试卷材料正文", parts: [] }],
+      input_images: [{ input_image_index: 1, questions: [{
+        id: 1, question_code: "24", question_stem: "试卷上的两小问", input_image_index: 1,
+        question_parts: [], figure_parts: [], answers,
+      }] }],
+    });
+    const review = {
+      input_images: [{ input_image_index: 1, coverage_evidence: "答题卡大区" }],
+      shared_areas: [{ answers: [1, 2].map(answer_index => ({ question_id: 1, answer_index })), evidence: "共用大区" }],
+    };
+    const steps: ToolCall[] = [
+      ["collect_input_aux_evidence", {}],
+      ["read_reference_image", { role: "paper", page: 2, region: [0, 500, 20, 530] }],
+      ["write", { path: draft, content }],
+      ["patch_draft", { draft, updates: [{ question_id: 1, answer_index: 1, fields: {
+        answer_parts: [{ input_image_index: 1, bbox: [1, 100, 39, 150] }],
+      } }] }],
+      ["export_final_result", { draft, review: { input_images: review.input_images } }],
+    ];
+    if (withKey) steps.push(["read_reference_image", { role: "answer", page: 1, zoom: 2 }]);
+    steps.push(["export_final_result", { draft, review }]);
+    let step = 0;
+    const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+      const last = body.messages.findLast(m => m.role === "tool")?.content;
+      if (step === 0) {
+        const initial = body.messages.find(m => m.role === "user")?.content;
+        assert(Array.isArray(initial));
+        assert.match(JSON.stringify(initial), /唯一定位图为答题卡/);
+        const attached = initial.filter(b => b.type === "image_url").map(b => b.image_url?.url);
+        assert.deepEqual(attached, [tall, tall, png, ...(withKey ? [png] : [])].map(v => "data:image/png;base64," + v));
+      } else if (step === 1) {
+        const evidence = JSON.parse(String(last));
+        assert.equal(evidence.input_images.length, 1);
+        assert.equal(evidence.input_images[0].ocr.cache_hit, true);
+        assert.deepEqual(evidence.input_images[0].yolo.categories.map((r: { cache_hit: boolean }) => r.cache_hit), [true, true]);
+      } else if (step === 2 || (withKey && step === 6)) {
+        assert.match(JSON.stringify(body.messages), step === 2 ? /image_size.{1,8}\[20,30\]/ : /image_size.{1,8}\[80,80\]/);
+      } else if (step === 4 || step === 5) {
+        const report = JSON.parse(String(last));
+        assert.equal(report.status, "invalid");
+        assert.match(report.errors[0].path, step === 4 ? /bbox/ : /shared_areas/);
+      }
+      sendSse(reply, step < steps.length ? [steps[step++]] : "done");
+    });
+    const image_sha256 = createHash("sha256").update(Buffer.from(png, "base64")).digest("hex");
+    const cache = (category: number) => ({ key: { schema: 1, image_sha256, size: [40, 40], category }, boxes: [] });
+    const input = {
+      paper_images: Array(2).fill({ mime_type: "image/png", data: tall }),
+      question_card_images: request.input.paper_images, answer_images: withKey ? request.input.paper_images : [],
+      mineru: { "1": { image_sha256, image_size: [40, 40], lines: [], skipped_lines: 0 } },
+      yolo: { "1": { "0": cache(0), "5": cache(5) } },
+    };
+    const invalid = await app.inject({
+      method: "POST", url, payload: { ...request, input: { ...input, mineru: { "2": input.mineru[1] } } },
+    });
+    assert.equal(invalid.json().error.code, "INVALID_EVIDENCE_PAGE");
+    const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+    assert.equal(response.statusCode, 200, response.body);
+    const { result, artifacts, run_id } = response.json();
+    assert.equal(result.input_images.length, 1);
+    const question = result.input_images[0].questions[0];
+    assert.deepEqual(question.question_parts, []);
+    assert.deepEqual(result.materials[0].parts, []);
+    for (const answer of question.answers) {
+      assert.deepEqual(answer.answer_parts, [part]);
+      assert.equal(answer.answer_position_type, "large_answer_area");
+      assert(!("answer_source" in answer));
+    }
+    const root = join(runRoot, request.task_id, run_id, "input");
+    assert.equal((await readFile(join(root, "image", "000001.png"))).toString("base64"), png);
+    assert.equal((await readFile(join(root, "paper", "000001.png"))).toString("base64"), tall);
+    const html = await readFile(artifacts.html, "utf8");
+    assert.match(html, /答题卡分析/);
+    assert.equal(html.match(/data:image\/jpeg;base64,/g)?.length, 2);
+  });
+}
 
 test("concurrent same-task runs isolate sessions and work directories and reject excess runs", async (t) => {
   const pending: ServerResponse[] = [];
@@ -516,11 +678,62 @@ test("run timeout aborts the open provider request and releases the slot", async
   assert.equal((await invoke()).statusCode, 422);
 });
 
-test("rejects malformed base64 and undecodable images", async (t) => {
+test("filled card choices need real boxes, printed codes and a consistent answer source", async (t) => {
+  const draft = "work/draft.json";
+  const card = { input_image_index: 1, bbox: [2, 5, 38, 30] };
+  const slot = {
+    input_image_index: 1, index: 1, type: "选择题", answer_stem: "选出正确项",
+    answer_position_type: "answer_sheet_option", option_codes: ["A", "B", "C", "D"],
+    choice_options: ["A", "B"].map(code => ({ code, content: "试卷选项" + code })),
+    answer_parts: [card], standard_answer: "B",
+    answer_source: { status: "matched", answer_image_indices: [1], raw_answer: "B", evidence: "答案表第1题" },
+  };
+  const review = { input_images: [{ input_image_index: 1, coverage_evidence: "已核对整组填涂区" }] };
+  const cases: Array<[object, RegExp?]> = [
+    [{ option_codes: [] }, /填涂区/],
+    [{ option_codes: ["A", "A"] }, /不重复/],
+    [{ answer_parts: [] }, /填涂区域/],
+    [{ answer_source: undefined }, /缺少字段/],
+    [{ standard_answer: "A" }, /raw_answer/],
+    [{}],
+  ];
+  const steps: ToolCall[] = [];
+  for (const [changes] of cases) {
+    const content = JSON.stringify({ subject: "英语", materials: [], input_images: [{
+      input_image_index: 1, questions: [{
+        id: 1, question_code: "1", input_image_index: 1, question_stem: "选出正确项",
+        question_parts: [], answers: [{ ...slot, ...changes }],
+      }],
+    }] });
+    steps.push(["write", { path: draft, content }], ["export_final_result", { draft, review }]);
+  }
+  let step = 0;
+  const { app } = await fixture(t, {}, (body, reply) => {
+    if (step && step % 2 === 0) {
+      const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+      const expected = cases[step / 2 - 1][1];
+      assert.equal(report.status, expected ? "invalid" : "ready");
+      if (expected) assert.match(report.errors[0].reason, expected);
+    }
+    sendSse(reply, step < steps.length ? [steps[step++]] : "done");
+  });
+  const input = { ...request.input, question_card_images: request.input.paper_images, answer_images: request.input.paper_images };
+  const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+  assert.equal(response.statusCode, 200, response.body);
+  const answer = response.json().result.input_images[0].questions[0].answers[0];
+  assert.deepEqual(answer.option_codes, slot.option_codes);
+  assert.deepEqual(answer.choice_options, slot.choice_options);
+  assert.deepEqual(answer.answer_parts, [card]);
+});
+
+test("rejects malformed base64, wrong MIME types and undecodable images in all groups", async (t) => {
   const { app } = await fixture(t);
-  for (const data of ["!!!", "AAAA"]) {
+  for (const [group, data, mime_type] of [
+    ["paper_images", "!!!", "image/png"], ["paper_images", "AAAA", "image/png"],
+    ["question_card_images", png, "image/jpeg"], ["answer_images", "AAAA", "image/png"],
+  ]) {
     const response = await app.inject({
-      method: "POST", url, payload: { ...request, input: { images: [{ data, mime_type: "image/png" }] } },
+      method: "POST", url, payload: { ...request, input: { ...request.input, [group]: [{ data, mime_type }] } },
     });
     assert.equal(response.statusCode, 400, response.body);
     assert.equal(response.json().error.code, "INVALID_IMAGE");
@@ -535,11 +748,13 @@ test("agent file tools reject access outside the assigned directories", async (t
       sendSse(reply, [
         ["read", { path: outsideFile }],
         ["write", { path: outsideFile, content: "overwritten" }],
+        ["write", { path: "work/answer_sources.json", content: "overwritten" }],
       ]);
     } else {
       const results = body.messages.filter(({ role }) => role === "tool").map(({ content }) => String(content));
       assert(results.some((value) => value.includes("Path is outside allowed directories")));
       assert(results.some((value) => value.includes("Writes must stay inside work/")));
+      assert(results.some((value) => value.includes("reserved for export_final_result")));
       sendSse(reply, "done");
     }
   });

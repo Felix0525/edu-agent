@@ -14,7 +14,7 @@ npm run build
 npm start
 ```
 
-`GET /health` 启动后即可访问。运行任务前，在 `.env` 中填写 `ARK_API_KEY` 和 `ARK_MODEL_ID`。模型配置沿用已验证的 Pi 1.8.0 实验中 DeepSeek Flash 1017 的接口兼容参数，默认使用火山方舟兼容端点、`high` 思考、64K 输出上限。部署时用当前账号可用的接入点 ID。可通过 `PYTHON` 指定虚拟环境中的 Python 可执行文件。
+启动后即可访问 `GET /health`。运行任务前，在 `.env` 中填写 `ARK_API_KEY` 和当前账号可用的接入点 ID（`ARK_MODEL_ID`）。服务默认使用火山方舟端点，思考强度为 `high`，输出上限为 65,536 个 token。可通过 `PYTHON` 指定虚拟环境中的 Python 可执行文件。
 
 默认监听 `127.0.0.1:3000`，单轮超时 30 分钟。并发上限由 `MAX_CONCURRENT_RUNS` 控制。配置项见 `.env.example`。生产认证和网络隔离留在后续部署阶段。
 
@@ -42,13 +42,15 @@ $body = @{
   task_id = "demo-001"
   skill = "paper-analysis"
   input = @{
-    images = @(
+    paper_images = @(
       @{
         mime_type = "image/jpeg"
         data = [Convert]::ToBase64String([IO.File]::ReadAllBytes("D:\exam\page-01.jpg"))
       }
     )
-    instruction = "按原图顺序分析试卷"
+    question_card_images = @()
+    answer_images = @()
+    instruction = "按定位图顺序分析试卷"
     delivery_mode = "low"
     question_boxes = $false
     material_boxes = $false
@@ -60,7 +62,21 @@ Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
   -TimeoutSec 1805
 ```
 
-`images` 为按页序排列的 JPEG 或 PNG，使用标准 Base64，直接传编码正文。每轮 1–24 张，单张图片的 Base64 正文上限 10 MiB，整个 HTTP JSON 请求体上限 64 MiB。单张上限 3,200 万像素，整轮上限 1 亿像素。`instruction` 可省略。交付默认沿用现有 Python 工具配置，为 `advanced`，开启题干框和材料框。
+### 输入图片
+
+| 输入字段 | 页数 | 用途 |
+| --- | --- | --- |
+| `paper_images` | 1–24，必填 | 提供试题语义。普通模式还承担定位。 |
+| `question_card_images` | 0–24，可省略 | 非空时按[答题卡规则](skills/paper-analysis/references/question-card.md)建题、排序、分组、定位。试卷只用于补齐题干、材料、选项和小问等语义。 |
+| `answer_images` | 0–24，可省略 | 按[答案卷规则](skills/paper-analysis/references/answer-images.md)逐个作答项提供标准答案及评阅依据。 |
+
+三组各自按页序传入 JPEG 或 PNG，无需逐页对应。可选组传 `[]` 等同省略。每张使用标准 Base64 正文，上限 10 MiB、3,200 万像素。三组合计最多 1 亿像素，整个 HTTP JSON 请求体含缓存上限 64 MiB。`instruction` 可省略。默认交付档位为 `advanced`，开启题干框和材料框。
+
+每轮只有一组定位图。答题卡模式使用 `question_card_images`，普通模式使用 `paper_images`。`result.input_images`、所有 `input_image_index`、全部框、HTML 叠图及辅助证据都使用这组图片的页序和校正方向后的像素坐标。图序从 1 开始。卡上未印的题干、材料和题图保留可提取的语义，对应框填 `[]`。答题卡模式下，每个作答项包含 `answer_position_type` 和 `option_codes`，大区内多个独立小问可共用同一个实框。
+
+两种模式下，试卷和答题卡上的手写、填涂只辅助定位。需要采用教师手写答案时，将该图放入 `answer_images`，允许同一图片同时用于试卷和答案卷。答案卷明确命中时忠实取答，缺卷或明确缺答时按题意求解。复核后仍模糊或相互冲突的答案留空。作文题的标准答案留空。先确定答案再生成评阅字段，依据不足的说明留空。
+
+### 响应
 
 成功返回 `task_id`、`run_id`、`skill`、`status`、正式 `result` JSON、`digest`、`delivery_policy`、`model_requests`、`usage` 和 `artifacts`。工件路径是服务进程所在机器的绝对路径。HTML 报告嵌入原图，由工作目录保留。调用方可直接使用响应中的结构化 JSON。
 
@@ -79,7 +95,7 @@ Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
 
 ### 预置 MinerU / YOLO 缓存
 
-可在 `input` 中同时或分别传入 `mineru` 和 `yolo`。二者以 `images` 中从 1 开始的图序字符串为键，支持只传部分页面。传入的是已有缓存文件解析后的 JSON 对象。
+可在 `input` 中同时或分别传入 `mineru` 和 `yolo`。二者以定位图从 1 开始的图序字符串为键，支持只传部分页面。例如 5 张试卷配 2 张答题卡时，键只能为 `"1"` 和 `"2"`，哈希和尺寸也必须对应答题卡。传入的是已有缓存文件解析后的 JSON 对象。
 
 ```python
 import json
@@ -102,7 +118,7 @@ payload["input"]["yolo"] = {
 
 - MinerU 使用标准化页 JSON，包含 `image_sha256`、`image_size`、`lines` 和 `skipped_lines`。现有的 `table_blocks` 等附加字段一并保留。
 - YOLO 每页以 `"0"`（括号）和 `"5"`（短横线）为类别键。每项使用原缓存的 `key` 和 `boxes`，其中 `key` 包含 `schema: 1`、`image_sha256`、`size` 和数值型 `category`。
-- `image_sha256` 对应上传前的原图字节，尺寸和坐标使用 EXIF 方向校正后的原图坐标系。原 Python 工具优先使用通过校验的缓存，空行和空框也可以命中。缺失或无效的页或类别按已配置的辅助接口补采。
+- `image_sha256` 对应上传前的定位图字节，尺寸和坐标使用 EXIF 方向校正后的定位图坐标系。Python 工具优先使用通过校验的缓存，空行和空框也可以命中。缺失或无效的页或类别按已配置的辅助接口补采。
 
 图片和缓存均计入同一个 64 MiB 请求体上限。
 
@@ -114,14 +130,17 @@ src/
   config.ts
   agent/                会话执行、工作目录、结果与日志
   tools/                paper-analysis 适配与 Python MCP 桥
-skills/paper-analysis/  已验证的 Skill 完整目录
+skills/paper-analysis/  试卷分析规则、参考样例和 Python 工具
 tests/server.test.ts   本地 HTTP、Pi 和 Python 集成测试
 data/runs/<task_id>/<run_id>/
-  input/image/         按页序写入原始图片
+  input/image/         按页序写入本轮定位图（试卷或答题卡）
+  input/paper/         仅答题卡模式，保存供补全语义的试卷
+  input/answer/        可选答案卷，独立编号
   input/mineru/        HTTP 请求预置的 MinerU 页缓存
   input/yolo/          HTTP 请求预置的 YOLO 页和类别缓存
-  work/                草稿、证据及需要方向校正的模型图片
-  delivery/            原 Skill 正式导出时生成 result.json 与 report.html
+  work/                草稿、证据及按图片角色分目录的方向校正副本
+  work/answer_sources.json  导出时记录每个非作文作答项的来源、匹配状态及依据
+  delivery/            正式导出的 result.json 与 report.html
   trace/run.json       ID、Skill 内容哈希、模型参数、时间、工具耗时、请求数、用量和状态
 ```
 
@@ -131,18 +150,18 @@ data/runs/<task_id>/<run_id>/
 
 读取文件失败时，日志和 `trace/run.json` 会记录 `error_code`，例如 `READ_NOT_FOUND` 或 `READ_PATH_DENIED`。
 
-## Skill 兼容性
+## Skill 运行方式
 
-| 文件或能力 | 调查和接入结果 |
+| 文件或能力 | 用途 |
 | --- | --- |
 | `SKILL.md` | 使用 Pi `DefaultResourceLoader` 显式加载单个 Skill。Pi 在系统提示中登记名称、描述和文档位置，模型按需使用受限的原生读工具打开正文。 |
-| `references/`、`agents/openai.yaml` | 参考文档、样图和相对路径原样保留。`agents/openai.yaml` 是原宿主的展示及默认提示元数据，Pi 通过 `SKILL.md` 的 front matter 发现 Skill。 |
-| `runtime/paper_reset_mcp.py`、`runtime/paper_mcp.py` | Python JSON-RPC stdio 服务可独立启动。`tools/list` 提供 9 个现有工具的 Schema，`tools/call` 返回文本和可选 Base64 图片。适配层向 Pi 注册相同工具名，并保留文本和图片块。 |
-| `runtime/run_paper_headless.py`、`runtime/record.cjs` | 原入口依赖 `dsh.cmd`、`DSH_HOME`、DSH MCP 插件及录制钩子。服务直接接入 Python MCP，并通过 Pi 事件记录本轮运行元数据。 |
+| `references/`、`agents/openai.yaml` | `references/` 提供分析规则和样图。`agents/openai.yaml` 定义展示名称和默认提示。Pi 通过 `SKILL.md` 的 front matter 发现 Skill。 |
+| `runtime/paper_reset_mcp.py`、`runtime/paper_mcp.py` | Python JSON-RPC stdio 服务可独立启动。除 9 个基础工具外，有参考图时提供 `read_reference_image` 查看语义试卷或答案卷。参考图裁片不登记为定位证据。 |
+| 服务执行与记录 | 服务直接调用 Python MCP，通过 Pi 事件记录本轮运行元数据。 |
 | `tools/` 和运行目录 | Python 用 Pillow、NumPy 读取 `input/image/`、统一 EXIF 方向并进行取证。服务保存原文件，对有 EXIF 旋转的图提供方向一致的模型输入。Agent 可以读 Skill 资料和本轮文件，写入范围限于本轮 `work/`。 |
-| MinerU / YOLO | HTTP 入参支持预置缓存，原有工具可通过 `PAPER_ANALYSIS_MINERU_URL` 和 `PAPER_ANALYSIS_YOLO_URL` 按需补采。 |
+| MinerU / YOLO | HTTP 入参支持预置缓存，工具可通过 `PAPER_ANALYSIS_MINERU_URL` 和 `PAPER_ANALYSIS_YOLO_URL` 按需补采。 |
 | 独立解题、验收与渲染 | 主 Session 自主取证、解题和复核。Python 的 `reset_result.py` 与 `shared_answer_regions.py` 负责草稿校验和共享区域拆分。服务用 `export_final_result` 的 `ready` 回执、交付策略、摘要和实际文件判定本轮是否交付。 |
 
-商业模型整卷、实际 MinerU 和 YOLO 服务、旧宿主与新服务的解析一致性及部署环境隔离属于后续验收。
+商业模型整卷分析、实际 MinerU 和 YOLO 服务及部署环境隔离仍需验证。
 
 [Pi 1.8.0 SDK 文档](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/sdk.md) · [火山方舟端点与认证](https://docs.volcengine.com/docs/ark/base-url-and-authentication?lang=zh)

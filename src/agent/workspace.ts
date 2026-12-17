@@ -51,6 +51,7 @@ export async function skillVersion(root: string) {
 
 export function fileTools(run: string, skill: string): ToolDefinition[] {
   const work = join(run, "work");
+  const answerSources = join(work, "answer_sources.json");
   const readable = [skill, work, join(run, "input"), join(run, "delivery")];
   const references = join(skill, "references");
   const referenceFolders = [references, join(references, "grading"), join(references, "examples")];
@@ -122,6 +123,7 @@ export function fileTools(run: string, skill: string): ToolDefinition[] {
       operations: {
         mkdir: async (dir) => {
           if (!within(work, dir)) throw new Error("Writes must stay inside work/");
+          if (within(answerSources, dir)) throw new Error("answer_sources.json is reserved for export_final_result");
           let parent = dir;
           while (true) {
             const actual = await realpath(parent).catch((error: NodeJS.ErrnoException) => {
@@ -143,6 +145,7 @@ export function fileTools(run: string, skill: string): ToolDefinition[] {
             if (error.code !== "ENOENT") throw error;
           });
           if (actual && !within(work, actual)) throw new Error("Writes must stay inside work/");
+          if (within(answerSources, actual ?? path)) throw new Error("answer_sources.json is reserved for export_final_result");
           const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
           await writeFile(path, content, { flag: flags });
         },

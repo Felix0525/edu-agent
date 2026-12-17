@@ -4,6 +4,7 @@ from itertools import combinations
 import re
 
 from tools import evidence_v43, paper
+from answer_sources import check_answer_source, check_card_position
 from shared_answer_regions import split_shared_answer_regions
 
 
@@ -30,7 +31,7 @@ def resolve_model_part(part, registry, sizes, *, answer_slot=False):
     return None
 
 
-def normalize(raw,sizes,policy,registry,lines):
+def normalize(raw,sizes,policy,registry,lines,*,card_mode=False,answer_page_count=0):
     """校验并展开草稿，拆分共享作答区，返回正式视图、核查信息及拆分记录。"""
     issues=[]
     hints=[]
@@ -132,7 +133,7 @@ def normalize(raw,sizes,policy,registry,lines):
         else:ids.add(mid)
         m["parts"]=parts(m.get("parts"),f"{path}.parts")
         if not policy.material_boxes and m["parts"]:problem(f"{path}.parts","本轮关闭了材料框，须填 []")
-        if policy.material_boxes and not m["parts"]:problem(f"{path}.parts","本轮须覆盖材料区域")
+        if policy.material_boxes and not card_mode and not m["parts"]:problem(f"{path}.parts","本轮须覆盖材料区域")
         materials.append(m)
     input_images=[]
     number=0
@@ -151,16 +152,19 @@ def normalize(raw,sizes,policy,registry,lines):
             text(q,"question_stem",qp)
             if not paper.nonempty(q.get("question_stem")):problem(f"{qp}.question_stem","须有卷面题干")
             if type(q.get("id")) is not int or q["id"]!=number:problem(f"{qp}.id",f"须按全卷阅读顺序编号为 {number}")
-            if type(q.get("input_image_index")) is not int or q["input_image_index"]!=i:problem(f"{qp}.input_image_index",f"须等于题干所在原图 {i}")
+            if type(q.get("input_image_index")) is not int or q["input_image_index"]!=i:problem(f"{qp}.input_image_index",f"须等于题目所属定位图 {i}")
             if not isinstance(q.get("question_code"),str):problem(f"{qp}.question_code","须为字符串，无印刷题号填空字符串")
             q.setdefault("score",None)
             try:paper.check_score(q,f"{qp}.score")
             except ValueError as exc:problem(f"{qp}.score",exc)
             q["question_parts"]=parts(q.get("question_parts"),f"{qp}.question_parts")
             q["figure_parts"]=parts(q.get("figure_parts",[]),f"{qp}.figure_parts")
-            if bool(q["question_parts"])!=policy.question_boxes:
-                problem(f"{qp}.question_parts","须给出题干框" if policy.question_boxes else "本轮关闭了题干框，须填 []")
-            if q["question_parts"] and q["question_parts"][0]["input_image_index"]!=i:
+            # 答题卡可能只有作答区，题干和材料来自试卷文本，不能补入试卷框。
+            if not policy.question_boxes and q["question_parts"]:
+                problem(f"{qp}.question_parts","本轮关闭了题干框，须填 []")
+            if not card_mode and policy.question_boxes and not q["question_parts"]:
+                problem(f"{qp}.question_parts","须给出题干框")
+            if not card_mode and q["question_parts"] and q["question_parts"][0]["input_image_index"]!=i:
                 problem(f"{qp}.question_parts[0].input_image_index","题干首分块须在题目起始原图")
             composition=q.get("type")=="作文题"
             for field,reason in paper.essay_errors(q):
@@ -172,9 +176,25 @@ def normalize(raw,sizes,policy,registry,lines):
                 problem(f"{qp}.answers",f"作文题必须保留 1 个作答单位，实际为 {actual}；"
                         "无书写区时仍保留 answer，并令 answer_parts=[]")
             result_answers=[]
+            required = ["index", "input_image_index", "type", "answer_stem", "standard_answer", "answer_parts"]
+            if card_mode:
+                required.extend(("answer_position_type", "option_codes"))
+            if answer_page_count and not composition:
+                required.append("answer_source")
             for k,a in enumerate(sequence(raw_answers,f"{qp}.answers"),1):
                 ap=f"{qp}.answers[{k-1}]"
-                a={**ANSWER_DEFAULTS,**record(a,ap,("index","input_image_index","type","answer_stem","standard_answer","answer_parts"),ANSWER_DEFAULTS)}
+                a={**ANSWER_DEFAULTS,**record(a,ap,required,ANSWER_DEFAULTS)}
+                if card_mode:
+                    try:
+                        check_card_position(a)
+                    except ValueError as exc:
+                        problem(ap, exc)
+                matched = False
+                if answer_page_count and not composition and "answer_source" in a:
+                    try:
+                        matched = check_answer_source(a.pop("answer_source"), a, answer_page_count)
+                    except ValueError as exc:
+                        problem(f"{ap}.answer_source", exc)
                 if type(a.get("index")) is not int or a["index"]!=k:problem(f"{ap}.index",f"须为 {k}")
                 for key in ("type","standard_answer","answer_code","correct_rule","fallibility_error_analysis","solve_thought"):
                     if not isinstance(a.get(key),str):problem(f"{ap}.{key}","须为字符串")
@@ -199,7 +219,8 @@ def normalize(raw,sizes,policy,registry,lines):
                         if a[key]!=[]:problem(f"{ap}.{key}","作文作答位此字段须为空数组")
                 if isinstance(a.get("type"),str) and isinstance(a.get("standard_answer"),str):
                     try:
-                        paper.check_answer_details(a, ap, subject, allow_missing_choice_options=True)
+                        paper.check_answer_details(a, ap, subject, allow_missing_choice_options=True,
+                                                   matched_reference=matched)
                     except (TypeError,ValueError) as exc:problem(ap,exc)
                 try:paper.check_score(a,f"{ap}.score")
                 except ValueError as exc:problem(f"{ap}.score",exc)
@@ -208,13 +229,21 @@ def normalize(raw,sizes,policy,registry,lines):
                     problem(f"{ap}.material_ids","含未登记材料 ID")
                 elif len(set(refs))!=len(refs):problem(f"{ap}.material_ids","材料 ID 重复")
                 a["answer_parts"]=parts(a.get("answer_parts"),f"{ap}.answer_parts",answer_key=(number,k))
+                if card_mode and a.get("answer_position_type") == "answer_sheet_option" and not a["answer_parts"]:
+                    problem(f"{ap}.answer_parts", "卡上已有填涂选项，须框选本题完整填涂区域")
                 expected=a["answer_parts"][0]["input_image_index"] if a["answer_parts"] else i
                 if type(a.get("input_image_index")) is not int or a["input_image_index"]!=expected:
-                    problem(f"{ap}.input_image_index",f"须为首分块原图页码，无框取题干页码，本项为 {expected}")
+                    problem(f"{ap}.input_image_index",f"须为首分块原图页码，无框取所属题目页码，本项为 {expected}")
                 box_keys=[(p["input_image_index"],tuple(p["bbox"])) for p in a["answer_parts"]]
                 if len(box_keys)!=len(set(box_keys)):problem(f"{ap}.answer_parts","同一答案中有重复分块")
                 answers[number,k]=(a,ap,composition)
                 result_answers.append(a)
+            if card_mode:
+                if not result_answers:
+                    problem(f"{qp}.answers", "答题卡题目至少保留一个作答项")
+                first = next((a["answer_parts"][0] for a in result_answers if a["answer_parts"]), None)
+                if first and first["input_image_index"] != i:
+                    problem(f"{qp}.input_image_index", "题目须归入首个实际作答区所在的答题卡页")
             questions.append({**q,"answers":result_answers})
         input_images.append({**pg,"questions":questions})
     question_groups = obj.get("question_groups", [])

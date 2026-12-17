@@ -2,6 +2,8 @@
 
 调用参数以宿主注册的 Schema 为准。按当前疑点选工具。工具返回的候选、结构校验和导出状态用于辅助核查，卷面归属、题意和作答要求由模型依据原图判断。
 
+本手册中的原图均指 `input/image/` 下的定位图。普通模式定位图是试卷，答题卡模式定位图是答题卡。只有定位图参与 `input_images`、所有正式坐标、MinerU、YOLO、候选引用与叠图。
+
 ## 工具速查
 
 ### 辅助证据
@@ -16,6 +18,7 @@
 | 要做的事 | 工具 |
 |---|---|
 | 看原图或裁片，可按需放大 | `read_image` |
+| 查阅语义试卷或答案卷，可按需放大 | `read_reference_image` |
 | 测量横线、括号和单元格，按需看叠图 | `detect_image` |
 | 对照草稿作答框与实际卷面 | `mark_and_compare_image` |
 
@@ -85,6 +88,16 @@ input/
 ### 图片
 
 以下三个图片工具都要求 `plan`。本节的题区对象可直接填写图序、区域和对应的可选参数。
+
+#### `read_reference_image`
+
+有参考图时提供。一次查看一张，`role` 取 `paper`（仅答题卡模式的试卷）或 `answer`（仅有答案卷时）。`page` 在所选组内从 1 开始。省略 `region` 查看整页，也可用方向校正后的像素坐标裁切。可选 `zoom` 范围为 1–6。附件过大时缩小范围或降低倍率。
+
+```json
+{"role":"answer","page":1,"region":[100,200,900,450],"zoom":2}
+```
+
+参考图只供辨读，不生成证据编号。参考图的页号和裁片坐标不能用作定位图索引或正式框。
 
 #### `read_image`
 
@@ -183,7 +196,9 @@ input/
 
 可改字段为 `answer_stem`、`type`、`standard_answer`、`correct_rule`、`fallibility_error_analysis`、`solve_thought`（字符串），`score`（数字或 `null`），以及 `answer_parts`、`choice_options`、`knowledge_points`、`score_points`、`material_ids`（数组）。字段内容沿用[输出约定](./output.md)。
 
-下面同时修改题目 ID 42 的答案和题目 ID 57 的作答框。
+答题卡模式还可修改 `answer_position_type` 和 `option_codes`。有答案卷时，非作文项可整体替换 [`answer_source`](answer-images.md)。重读原图确认转录有误时，在同一次更新里同步修正 `raw_answer` 和 `standard_answer`，复核相关评阅字段。
+
+以下为无答案卷时同时修改题目 ID 42 的答案和题目 ID 57 的作答框的示例。
 
 ```json
 {
@@ -207,7 +222,7 @@ input/
 | 字段 | 类型与含义 |
 |---|---|
 | `question_ids` | 非空正整数数组，填草稿中题目的 `id`。同一题在整次调用中只移动一次。 |
-| `target_input_image_index` | 正整数，题干实际起始的目标原图索引。 |
+| `target_input_image_index` | 正整数，普通模式取题干起始图，答题卡模式取首个实际作答区所在卡图。 |
 
 ```json
 {"draft":"work/draft.json","moves":[{"question_ids":[63,64,65],"target_input_image_index":5}]}
@@ -229,7 +244,7 @@ input/
 
 #### `export_final_result`
 
-必填 `draft`（草稿路径）和 `review`（复核对象）。校验合格后生成 `result.json`、`report.html` 和复核记录。整卷已核对后可直接导出；`ready` 表示导出完成。若失败，按报出的字段和原因修正。最终报告从结果 JSON 渲染并内嵌原图。
+必填 `draft`（草稿路径）和 `review`（复核对象）。校验合格后生成 `result.json`、`report.html` 和复核记录。整卷已核对后可直接导出，`ready` 表示导出完成。若失败，按报出的字段和原因修正。最终报告从结果 JSON 渲染并内嵌定位图。宿主负责生成 `work/answer_sources.json`，请勿自行创建或修改该文件。
 
 `export_final_result` 示例：
 

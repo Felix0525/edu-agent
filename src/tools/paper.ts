@@ -10,9 +10,12 @@ import { fileTools, within } from "../agent/workspace.js";
 export const paperSkill = join(projectRoot, "skills/paper-analysis");
 
 type Evidence = Record<string, unknown>;
+type PaperImage = { data: string; mime_type: "image/jpeg" | "image/png" };
 
 export interface PaperInput {
-  images: Array<{ data: string; mime_type: "image/jpeg" | "image/png" }>;
+  paper_images: PaperImage[];
+  question_card_images?: PaperImage[];
+  answer_images?: PaperImage[];
   mineru?: Record<string, Evidence>;
   yolo?: Record<string, Partial<Record<"0" | "5", Evidence>>>;
   instruction?: string;
@@ -21,21 +24,25 @@ export interface PaperInput {
   material_boxes?: boolean;
 }
 
+const imageListSchema = {
+  type: "array", maxItems: 24,
+  items: {
+    type: "object", additionalProperties: false, required: ["data", "mime_type"],
+    properties: {
+      data: { type: "string", minLength: 1, maxLength: 10 * 1024 * 1024 },
+      mime_type: { enum: ["image/jpeg", "image/png"] },
+    },
+  },
+} as const;
+
 export const paperInputSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["images"],
+  required: ["paper_images"],
   properties: {
-    images: {
-      type: "array", minItems: 1, maxItems: 24,
-      items: {
-        type: "object", additionalProperties: false, required: ["data", "mime_type"],
-        properties: {
-          data: { type: "string", minLength: 1, maxLength: 10 * 1024 * 1024 },
-          mime_type: { enum: ["image/jpeg", "image/png"] },
-        },
-      },
-    },
+    paper_images: { ...imageListSchema, minItems: 1 },
+    question_card_images: imageListSchema,
+    answer_images: imageListSchema,
     mineru: {
       type: "object",
       propertyNames: { pattern: "^[1-9][0-9]?$" },
@@ -61,10 +68,13 @@ type Reply = { content: Array<TextContent | ImageContent>; isError?: boolean };
 type Delivery = { status: string; json: string; html: string; digest: string; delivery_policy: unknown };
 
 export async function preparePaper(python: string, run: string, skill: string, input: PaperInput, signal: AbortSignal) {
+  const cards = input.question_card_images ?? [];
+  const answers = input.answer_images ?? [];
+  const locating = cards.length ? cards : input.paper_images;
   const mineruPages = Object.keys(input.mineru ?? {});
   const yoloPages = Object.keys(input.yolo ?? {});
-  if ([...mineruPages, ...yoloPages].some((page) => Number(page) > input.images.length)) {
-    throw new RunError(400, "INVALID_EVIDENCE_PAGE", "Evidence page must refer to an image in this request");
+  if ([...mineruPages, ...yoloPages].some((page) => Number(page) > locating.length)) {
+    throw new RunError(400, "INVALID_EVIDENCE_PAGE", "Evidence page must refer to a localization image");
   }
 
   const policy = {
@@ -76,24 +86,37 @@ export async function preparePaper(python: string, run: string, skill: string, i
   if (!policy.question_boxes) flags.push("--no-question-boxes");
   if (!policy.material_boxes) flags.push("--no-material-boxes");
 
-  const imageDir = join(run, "input", "image");
+  const groups = [
+    { label: "试卷 paper_images", dir: cards.length ? "paper" : "image", pages: input.paper_images },
+    { label: "答题卡 question_card_images", dir: "image", pages: cards },
+    { label: "答案卷 answer_images", dir: "answer", pages: answers },
+  ];
+  const files: Array<{ path: string; image: PaperImage }> = [];
+  const segments: string[] = [];
+  for (const { label, dir, pages } of groups) {
+    if (!pages.length) continue;
+    const start = files.length + 1;
+    const range = pages.length === 1 ? start : `${start}–${files.length + pages.length}`;
+    segments.push(`附件第 ${range} 张为${label}，共 ${pages.length} 张，目录 input/${dir}/。`);
+    await mkdir(join(run, "input", dir), { recursive: true });
+    for (const [index, image] of pages.entries()) {
+      signal.throwIfAborted();
+      const bytes = Buffer.from(image.data, "base64");
+      if (!bytes.length || bytes.toString("base64") !== image.data) {
+        throw new RunError(400, "INVALID_IMAGE", "Each image must use standard padded base64");
+      }
+      const stem = String(index + 1).padStart(6, "0");
+      const path = join(dir, `${stem}.${image.mime_type === "image/jpeg" ? "jpg" : "png"}`);
+      await writeFile(join(run, "input", path), bytes, { signal, flag: "wx" });
+      files.push({ path, image });
+    }
+  }
   const mineruDir = join(run, "input", "mineru");
   const yoloDir = join(run, "input", "yolo");
-  await mkdir(imageDir, { recursive: true });
   if (mineruPages.length) await mkdir(mineruDir);
   if (yoloPages.length) await mkdir(yoloDir);
-  const files: string[] = [];
-  for (const [index, image] of input.images.entries()) {
-    signal.throwIfAborted();
-    const bytes = Buffer.from(image.data, "base64");
-    if (!bytes.length || bytes.toString("base64") !== image.data) {
-      throw new RunError(400, "INVALID_IMAGE", "Each image must use standard padded base64");
-    }
-    const page = index + 1;
+  for (let page = 1; page <= locating.length; page++) {
     const stem = String(page).padStart(6, "0");
-    const file = `${stem}.${image.mime_type === "image/jpeg" ? "jpg" : "png"}`;
-    files.push(file);
-    await writeFile(join(imageDir, file), bytes, { signal, flag: "wx" });
     const mineru = input.mineru?.[page];
     if (mineru) {
       await writeFile(join(mineruDir, `${stem}.json`), JSON.stringify(mineru), { signal, flag: "wx" });
@@ -135,22 +158,38 @@ export async function preparePaper(python: string, run: string, skill: string, i
       })),
     ];
     const images: ImageContent[] = [];
-    for (const [index, file] of files.entries()) {
-      const corrected = await readFile(join(run, "work", file), { signal }).catch((error: NodeJS.ErrnoException) => {
+    for (const { path, image } of files) {
+      const corrected = await readFile(join(run, "work", "prompt", path), { signal }).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
       });
       images.push({
         type: "image",
-        mimeType: input.images[index].mime_type,
-        data: corrected?.toString("base64") ?? input.images[index].data,
+        mimeType: image.mime_type,
+        data: corrected?.toString("base64") ?? image.data,
       });
     }
 
+    const prompt = [
+      "使用 paper-analysis 分析本轮试卷。各组按请求顺序独立从 1 编号，组间不要求逐页对应。",
+      ...segments,
+      cards.length
+        ? "答题卡模式。先读 references/question-card.md。按卡上的任务建题并定位，结合试卷确认题意与作答项。"
+          + "唯一定位图为答题卡，试卷独有的题干、材料和题图的框填 []。每个 answer 填 answer_position_type 和 option_codes。"
+        : "普通模式。唯一定位图为试卷。",
+      "input_images、input_image_index、正式坐标及辅助证据只对应 input/image/ 的定位图，按组内图序填写。"
+        + "试卷和答题卡上的手写、填涂及其 OCR 文字只辅助定位，绝不作为答案或解题依据。",
+      answers.length
+        ? "先读 references/answer-images.md。逐作答项匹配答案卷，明确对应时忠实采用，不纠错。"
+          + "明确缺答才自主求解，模糊或冲突经局部复核仍不确定时留空。草稿每个非作文 answer 填临时 answer_source 对象。"
+        : "本轮没有答案卷，依据题面自主求解。",
+      "依据最终采用的答案和题意生成解析、易错点与适用的评阅规则，不编造依据。",
+      cards.length || answers.length ? "可用 read_reference_image 查阅参考图或局部裁片。" : "",
+      mineruPages.length || yoloPages.length ? "本轮附有辅助证据缓存，需要时可调用 collect_input_aux_evidence。" : "",
+      `交付参数为 ${JSON.stringify(policy)}。草稿保存到 work/draft.json，正式交付请调用 export_final_result。`,
+      input.instruction ? `\n${input.instruction}` : "",
+    ].filter(Boolean).join("\n");
     return {
-      prompt: `使用 paper-analysis 分析本轮所附试卷。原图按请求顺序编号，从 1 开始，目录为 input/image/。`
-        + `交付参数为 ${JSON.stringify(policy)}。草稿保存到 work/draft.json，正式交付请调用 export_final_result。`
-        + (mineruPages.length || yoloPages.length ? "本轮附有辅助证据缓存，需要时可调用 collect_input_aux_evidence。" : "")
-        + (input.instruction ? `\n\n${input.instruction}` : ""),
+      prompt,
       images, tools, close: () => mcp.close(),
       async accept() {
         const output = join(run, "delivery");

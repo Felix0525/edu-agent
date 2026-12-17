@@ -85,6 +85,10 @@ function selectQuestion(index, slot=null) {
   render();
   document.getElementById(`question-${index}-${slot??'title'}`).focus({preventScroll:true});
 }
+const positionLabels = {
+  answer_sheet_option: '选项填涂区', underline: '横线', parenthesis: '括号',
+  large_answer_area: '大题作答区', drawing_area: '绘图区', matching_area: '连线区', other: '其他'
+};
 function showAnswer(parent, slot, questionIndex) {
   const card=add(parent,'div');
   card.className='answer-card';
@@ -102,6 +106,8 @@ function showAnswer(parent, slot, questionIndex) {
     add(details,'dd',value);
   };
   entry('作答题文',slot.answer_stem);
+  entry('作答形式',positionLabels[slot.answer_position_type]);
+  entry('填涂编号',slot.option_codes?.join('、'));
   entry('选项',slot.choice_options?.map(option=>`${option.code} ${option.content||'（图形）'}`).join('\n'));
   entry('参考答案',slot.standard_answer);
   entry('知识点',slot.knowledge_points?.join('、'));

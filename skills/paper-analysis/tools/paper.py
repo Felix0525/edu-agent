@@ -135,8 +135,9 @@ def check_score(entry, label):
     raise ValueError(f"{label}的 score 必须是非负有限数字或 null")
 
 
-def check_answer_details(answer, label, subject, *, strict=True, allow_missing_choice_options=False):
-    """校验作答内容及学科适用性；允许空选项时仍检查已提供的选项与答案。"""
+def check_answer_details(answer, label, subject, *, strict=True, allow_missing_choice_options=False,
+                         matched_reference=False):
+    """校验作答及学科适用性。已核对来源的答案卷转录可保留超出印刷范围的代码。"""
     if strict and answer["type"] not in ANSWER_TYPES:
         raise ValueError(f"{label}的题型不在 references/question-types.md 中：{answer['type']}")
     for field in SOLUTION_NOTE_FIELDS:
@@ -165,7 +166,9 @@ def check_answer_details(answer, label, subject, *, strict=True, allow_missing_c
     if strict and answer["type"] == "选择题":
         if not codes and not allow_missing_choice_options:
             raise ValueError(f"{label}缺少选择题 choice_options；补查印刷选项或引用 option_bank_id。若选项不在提供的原图，先按证据不足处理，不得编造选项。")
-        if codes and not valid_choice_answer(answer.get("standard_answer", ""), codes):
+        if not codes and not matched_reference and nonempty(answer.get("standard_answer")):
+            raise ValueError(f"{label}缺少印刷选项且无答案卷命中，不能推测答案代码。请补全选项或留空并登记依据。")
+        if codes and not matched_reference and not valid_choice_answer(answer.get("standard_answer", ""), codes):
             raise ValueError(f"{label}的 standard_answer 不是已登记的选项代码：{answer.get('standard_answer')}")
     points = answer.get("score_points", [])
     if not isinstance(points, list) or (points and answer["type"] not in SCORE_POINT_TYPES):

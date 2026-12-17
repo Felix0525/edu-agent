@@ -98,7 +98,9 @@ def split_shared_answer_regions(result, iou_threshold=0.90):
             if question.get("type") == "作文题":
                 continue
             answers = question["answers"]
-            eligible = [a["answer_parts"] if a["type"] == "填空题" and not a.get("choice_options") else []
+            # 卡上多个逻辑小问可能共用一个完整大区，不按填空数切割真实书写空间。
+            eligible = [a["answer_parts"] if a["type"] == "填空题" and not a.get("choice_options")
+                        and a.get("answer_position_type") in (None, "underline", "parenthesis") else []
                         for a in answers]
             start = 0
             while start < len(answers):

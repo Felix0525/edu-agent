@@ -1,11 +1,17 @@
 """Agent Reset 的取证、草稿修订、校验和正式导出接口。"""
 import argparse
+import base64
+from contextlib import ExitStack
 import importlib
+from io import BytesIO
 import json
+from math import isfinite, sqrt
+import os
 from pathlib import Path
 import sys
 from uuid import uuid4
 
+from answer_sources import POSITION_TYPES, SOURCE_STATUSES, source_records
 from paper_mcp import PaperTools, REGION, STRING, INTEGER, array, publish_evidence, review_record, serve
 
 
@@ -38,6 +44,16 @@ INPUT_INDEX = {**INTEGER, "minimum": 1}
 REGION_FIELDS = {"input_image_index": INPUT_INDEX, "region": BBOX}
 ATTACHMENTS = {key: PLAN[key] for key in ("images", "max_images")}
 MAX_IMAGE_ZOOM = 6
+ZOOM = {"type": "number", "minimum": 1, "maximum": MAX_IMAGE_ZOOM}
+
+
+def view_size(region, zoom):
+    """限制原图和参考图局部放大的比例及像素开销。"""
+    if type(zoom) not in (int, float) or not 1 <= zoom <= MAX_IMAGE_ZOOM or not isfinite(zoom):
+        raise ValueError(f"zoom 须为 1–{MAX_IMAGE_ZOOM}，省略时保持原像素尺度")
+    width, height = region[2] - region[0], region[3] - region[1]
+    effective = min(zoom, max(1, sqrt(16_000_000 / (width * height))))
+    return [round(width * effective), round(height * effective)]
 
 
 def image_plan(**fields):
@@ -65,16 +81,23 @@ PATCH_FIELDS = {
     "score_points": array(review_record({"name": STRING, "correct_rule": STRING})),
     "material_ids": array(STRING),
 }
-ANSWER_PATCH = review_record({
-    "question_id": {**INTEGER, "minimum": 1},
-    "answer_index": {**INTEGER, "minimum": 1},
-    "fields": {"type": "object", "minProperties": 1, "additionalProperties": False, "properties": PATCH_FIELDS},
-})
+
+def patch_fields(card_mode, has_answers):
+    """按本轮图片角色开放可修改字段，校验和导出仍核对完整草稿。"""
+    fields = PATCH_FIELDS.copy()
+    if card_mode:
+        fields.update(answer_position_type={"enum": list(POSITION_TYPES)}, option_codes=array(STRING))
+    if has_answers:
+        fields["answer_source"] = review_record({
+            "status": {"enum": list(SOURCE_STATUSES)}, "answer_image_indices": array(INPUT_INDEX),
+            "raw_answer": STRING, "evidence": STRING,
+        })
+    return fields
 
 QUESTION_MOVE = review_record({
     "question_ids": {**array(INPUT_INDEX), "minItems": 1, "uniqueItems": True,
                      "description": "草稿中要移动的题目 ID，使用 question.id。"},
-    "target_input_image_index": {**INPUT_INDEX, "description": "题干实际起始的目标原图索引。"},
+    "target_input_image_index": {**INPUT_INDEX, "description": "题目所属定位图索引；答题卡模式取首个实际作答区所在卡页。"},
 })
 
 
@@ -107,6 +130,21 @@ class ResetTools(PaperTools):
         add_delivery_options(parser)
         self.policy=DeliveryPolicy.from_args(parser.parse_args(flags))
         self.v4=OriginalEvidence(self.source,self.workspace)
+        # 仅 input/image 进入取证、坐标校验和报告。其他两组按需解码，绝不登记定位候选。
+        self.references = {}
+        for role in ("paper", "answer"):
+            directory = self.file(self.source / role)
+            if directory.is_dir():
+                self.references[role] = [self.file(p) for p in sorted(directory.iterdir())
+                                         if p.suffix.lower() in {".jpg", ".jpeg", ".png"}]
+        self.card_mode = bool(self.references.get("paper"))
+        self.answer_page_count = len(self.references.get("answer", []))
+        self.patch_fields = patch_fields(self.card_mode, self.answer_page_count > 0)
+        answer_patch = review_record({
+            "question_id": INPUT_INDEX, "answer_index": INPUT_INDEX,
+            "fields": {"type": "object", "minProperties": 1, "additionalProperties": False,
+                       "properties": self.patch_fields},
+        })
         (self.workspace/"allow-empty-and-shared").touch()
         kinds = {**array({"enum": list(paper.DETECTION_KINDS + paper.MEASUREMENT_KINDS)}), "minItems": 1}
         self.specs={
@@ -117,7 +155,7 @@ class ResetTools(PaperTools):
                                   {"plan": image_plan(), "evidence_ids": {**array(STRING), "minItems": 1, "maxItems": 32},
                                    **ATTACHMENTS}, ()),
             "read_image":("读取整张原图或局部裁片。同一调用可选择多个区域，并按需放大。",
-                            {"plan": image_plan(zoom={"type": "number", "minimum": 1, "maximum": MAX_IMAGE_ZOOM}),
+                            {"plan": image_plan(zoom=ZOOM),
                              "max_images": ATTACHMENTS["max_images"]}, ("plan",)),
             "detect_image":("测量指定原图题区的横线、括号、单元格等。区域 kinds 优先，顶层 kinds 是批次默认值。",
                               {"plan": image_plan(kinds=kinds,
@@ -131,13 +169,18 @@ class ResetTools(PaperTools):
             "validate_draft":("拆分已确认的共享填空区并校验草稿，保留原文件。需要叠图时传 compare plan。",
                             {"draft":STRING,**PLAN},("draft",)),
             "patch_draft":("按现有题目 ID 和作答索引批量修订草稿，只传变化字段，整批校验通过才写回。",
-                            {"draft": STRING, "updates": {**array(ANSWER_PATCH), "minItems": 1}}, ("draft", "updates")),
+                            {"draft": STRING, "updates": {**array(answer_patch), "minItems": 1}}, ("draft", "updates")),
             "move_draft_questions": ("按题目 ID 批量修正草稿的原图归属。校验通过后写回，按题目 ID 保持顺序，不改原图坐标。",
                                      {"draft": STRING, "moves": {**array(QUESTION_MOVE), "minItems": 1}},
                                      ("draft", "moves")),
             "export_final_result":("读取当前草稿及实际原图核查记录，确定性导出 result.json 和 report.html。",
                              {"draft":STRING,"review":REVIEW},("draft","review")),
         }
+        if self.references:
+            self.specs["read_reference_image"] = (
+                "查看语义试卷 paper 或答案卷 answer。page 在本组内从 1 开始，region 可选，仅供辨读，不能作为定位证据。",
+                {"role": {"enum": list(self.references)}, "page": INPUT_INDEX, "region": BBOX, "zoom": ZOOM},
+                ("role", "page"))
         mode={**IMAGE_REGION,"properties":{**IMAGE_REGION["properties"],"kinds":kinds}}
         self.specs["validate_draft"][1]["plan"]=array({**mode,"properties":{**mode["properties"],"mode":{"enum":["compare"]}}})
 
@@ -159,6 +202,8 @@ class ResetTools(PaperTools):
             return self.read_aux_evidence(args)
         if name == "read_image":
             return self.read_images(args)
+        if name == "read_reference_image":
+            return self.read_reference_image(args)
         if name == "detect_image":
             request = self.with_image_mode(args, "detect")
             if "kinds" in request:
@@ -201,10 +246,37 @@ class ResetTools(PaperTools):
             args["plan"] = plan
         return self.inspect_regions(self.with_image_mode(args, "evidence"))
 
+    def read_reference_image(self, args):
+        """只读参考页或局部，不使用定位页的缓存、页号或证据注册表。"""
+        from PIL import Image, ImageOps
+        from tools import paper
+
+        role, page = args["role"], args["page"]
+        pages = self.references.get(role, [])
+        if type(page) is not int or not 1 <= page <= len(pages):
+            raise ValueError("参考图角色或页码超出本轮范围")
+        with Image.open(pages[page - 1]) as image:
+            ImageOps.exif_transpose(image, in_place=True)
+            region = args.get("region", [0, 0, *image.size])
+            if not paper.frame(region, image.size):
+                raise ValueError("region 必须位于方向校正后的参考图内")
+            size = view_size(region, args.get("zoom", 1))
+            crop = image.crop(region)
+        if crop.mode != "RGB":
+            crop = crop.convert("RGB")
+        if list(crop.size) != size:
+            crop = crop.resize(size, Image.Resampling.LANCZOS)
+        data = BytesIO()
+        crop.save(data, format="PNG")
+        if data.tell() > int(os.environ.get("PAPER_MCP_IMAGE_BYTES", "6000000")):
+            raise ValueError("参考图附件过大，请缩小 region 或降低 zoom")
+        return self.reply({"role": role, "page": page, "region": region, "image_size": size},
+                          [{"type": "image", "mimeType": "image/png",
+                            "data": base64.b64encode(data.getbuffer()).decode("ascii")}])
+
     def read_images(self, args):
         """裁切指定原图并可选放大，保留与原图坐标的换算关系。"""
         from PIL import Image
-        from math import isfinite, sqrt
         from tools import evidence_registry, paper
 
         plan = args["plan"]
@@ -222,17 +294,13 @@ class ResetTools(PaperTools):
             zoom = item.get("zoom", 1)
             if not paper.frame(region, self.v4.sizes[index]):
                 raise ValueError("region 必须是有效的原图像素框")
-            if type(zoom) not in (int, float) or not 1 <= zoom <= MAX_IMAGE_ZOOM or not isfinite(zoom):
-                raise ValueError(f"zoom 须为 1–{MAX_IMAGE_ZOOM}，省略时保持原像素尺度")
-            validated.append((index, region, zoom))
+            validated.append((index, region, view_size(region, zoom)))
 
         directory = self.workspace / "image-views"
         directory.mkdir(exist_ok=True)
         rows = []
-        for index, region, zoom in validated:
+        for index, region, size in validated:
             width, height = region[2] - region[0], region[3] - region[1]
-            effective = min(zoom, max(1, sqrt(16_000_000 / (width * height))))
-            size = [round(width * effective), round(height * effective)]
             key = evidence_registry.canonical([index, region, size])
             path = directory / (paper.sha256(key).hexdigest()[:24] + ".png")
             if not path.is_file():
@@ -294,7 +362,7 @@ class ResetTools(PaperTools):
                 raise ValueError(f"{label} 重复修改同一个作答位，请合并 fields")
             seen.add(key)
             fields = update["fields"]
-            if not isinstance(fields, dict) or not fields or fields.keys() - PATCH_FIELDS.keys():
+            if not isinstance(fields, dict) or not fields or fields.keys() - self.patch_fields.keys():
                 raise ValueError(f"{label}.fields 须包含可修改的作答字段")
             question, answer = targets[key]
             changed = {field: value for field, value in fields.items() if field not in answer or json.dumps(answer[field], sort_keys=True) != json.dumps(value, sort_keys=True)}
@@ -397,11 +465,16 @@ class ResetTools(PaperTools):
             return self.reply({"status": "invalid", "errors": issues[:25], "error_count": len(issues)})
         return self.reply({"status": "moved", "draft": args["draft"], "changes": changes})
 
+    def _normalize(self, raw, registry):
+        """修订、校验、叠图和交付只使用宿主从本轮输入认定的角色。"""
+        return self.result_protocol.normalize(
+            raw, self.v4.sizes, self.policy, registry, self.v4.ocr_lines,
+            card_mode=self.card_mode, answer_page_count=self.answer_page_count)
+
     def _save_validated_draft(self, path, original, draft, registry):
         """校验整份草稿，通过后原子写回。结构错误时返回明细并保留原文件。"""
         from tools import paper
-        source = self.v4
-        _, issues, _, _, _, _ = self.result_protocol.normalize(draft, source.sizes, self.policy, registry, source.ocr_lines)
+        _, issues, _, _, _, _ = self._normalize(draft, registry)
         if issues:
             return issues
         staged = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
@@ -414,13 +487,12 @@ class ResetTools(PaperTools):
             staged.unlink(missing_ok=True)
         return []
 
-    def normalize_draft(self,draft):
+    def normalize_draft(self,draft,raw=None):
         """为校验、叠图和交付构造同一派生视图，独立保存共享区域处理记录。"""
         from tools import paper
-        raw=self.read_draft(draft)
-        source=self.v4
-        obj,issues,hints,answers,shared,audit=self.result_protocol.normalize(
-            raw,source.sizes,self.policy,source.regions(),source.ocr_lines)
+        if raw is None:
+            raw = self.read_draft(draft)
+        obj,issues,hints,answers,shared,audit=self._normalize(raw,self.v4.regions())
         info={}
         if audit:
             path=self.workspace/("shared-answer-regions-"+uuid4().hex[:12]+".json")
@@ -445,7 +517,8 @@ class ResetTools(PaperTools):
         """统一使用拆分后的视图校验、叠图及正式导出。"""
         from tools import paper
         source=self.v4
-        obj,issues,hints,answers,shared,info=self.normalize_draft(args["draft"])
+        raw=self.read_draft(args["draft"])
+        obj,issues,hints,answers,shared,info=self.normalize_draft(args["draft"],raw)
         if export and not issues:
             issues.extend(self.review_fields(args["review"], REVIEW, "review"))
         if export and not issues:
@@ -474,9 +547,17 @@ class ResetTools(PaperTools):
         digest=paper.digest(obj["input_images"],source.images,obj["subject"],obj["materials"],
                             fingerprints=source.fingerprints)
         review_path=self.workspace/("export-review-"+uuid4().hex[:12]+".json")
-        html=paper.render_result(obj,source.images,"试卷分析",policy=self.policy)
-        paper.save_new(review_path,{"draft":args["draft"],"digest":digest,"review":args["review"],**info})
-        paper.write_pair(report,html,obj,result)
+        html=paper.render_result(obj,source.images,"答题卡分析" if self.card_mode else "试卷分析",policy=self.policy)
+        source_path = self.workspace / "answer_sources.json"
+        # 交付冲突时只撤销本次新增的记录，保留已有文件并允许修复后重新导出。
+        with ExitStack() as rollback:
+            paper.save_new(source_path, {"digest": digest, "answers": source_records(raw)})
+            rollback.callback(source_path.unlink, missing_ok=True)
+            info["answer_sources"] = str(source_path)
+            paper.save_new(review_path,{"draft":args["draft"],"digest":digest,"review":args["review"],**info})
+            rollback.callback(review_path.unlink, missing_ok=True)
+            paper.write_pair(report,html,obj,result)
+            rollback.pop_all()
         stem_warnings=[item for item in hints if item["path"].endswith(".answer_stem")]
         return self.reply({"status":"ready",**stats,"subject":obj["subject"],"digest":digest,"html":str(report),
                            "json":str(result),"review":str(review_path),"delivery_policy":self.policy.record(),**info,
