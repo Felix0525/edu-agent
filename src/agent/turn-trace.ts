@@ -1,6 +1,7 @@
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { paperResult } from "../tools/paper-trace.js";
 import { imageEnd, imageStart, requestImages, type ImageBatch } from "./image-trace.js";
+import type { ReasoningLog } from "./reasoning-log.js";
 
 export type ToolRecord = { tool: string; duration_ms?: number; is_error: boolean; error_code?: string };
 interface ToolTrace extends Partial<ToolRecord> {
@@ -11,7 +12,7 @@ interface ToolTrace extends Partial<ToolRecord> {
   result?: object;
   images?: ImageBatch;
 }
-interface Turn {
+export interface Turn {
   index: number;
   started_ms: number;
   request_ms: number | null;
@@ -63,13 +64,14 @@ export class TurnRecorder {
   private reasoning: number | null = null;
   private pending = new Map<string, ToolTrace>();
 
-  constructor(private elapsed: () => number) {}
+  constructor(private elapsed: () => number, private reasoningLog?: ReasoningLog) {}
 
   retry(attempt: number) {
     this.retryAttempt = attempt;
   }
 
   start() {
+    if (this.current) this.reasoningLog?.finish(this.current, this.reasoning);
     this.current = {
       index: this.turns.length + 1, started_ms: this.elapsed(), request_ms: null, first_output_ms: null,
       model_end_ms: null, ended_ms: null, model_duration_ms: null, duration_ms: null, http_statuses: [],
@@ -105,6 +107,12 @@ export class TurnRecorder {
       this.reasoning = isCount(value) ? value : null;
     }
     const delta = choice?.delta;
+    if (this.reasoningLog && delta) {
+      // Match Pi's field precedence when a provider sends multiple aliases.
+      const text = [delta.reasoning_content, delta.reasoning, delta.reasoning_text]
+        .find(value => typeof value === "string" && value.length > 0);
+      if (text) this.reasoningLog.chunk(text, this.elapsed());
+    }
     if (turn.first_output_ms === null && delta && (delta.content || delta.reasoning_content
       || delta.reasoning || delta.reasoning_text || (Array.isArray(delta.tool_calls)
         && delta.tool_calls.some(call => call?.function?.name || call?.function?.arguments)))) {
@@ -159,7 +167,14 @@ export class TurnRecorder {
     if (!this.current) return;
     this.current.ended_ms = this.elapsed();
     this.current.duration_ms = this.current.ended_ms - this.current.started_ms;
+    this.reasoningLog?.finish(this.current, this.reasoning);
     this.current = undefined;
     this.pending.clear();
+  }
+
+  async close() {
+    // A cancelled stream may have no message_end or turn_end.
+    if (this.current) this.reasoningLog?.finish(this.current, this.reasoning);
+    await this.reasoningLog?.close();
   }
 }

@@ -7,6 +7,7 @@ import { paperSkill, preparePaper, type PaperInput } from "../tools/paper.js";
 import { paperArgs } from "../tools/paper-trace.js";
 import { RunError } from "./errors.js";
 import { imageEnd, imageStart, type ImageBatch } from "./image-trace.js";
+import { ReasoningLog } from "./reasoning-log.js";
 import { TurnRecorder, type ToolRecord } from "./turn-trace.js";
 import { readErrorCode, skillVersion, within } from "./workspace.js";
 
@@ -52,7 +53,11 @@ export async function runAgent(
   const identity = { task_id: request.task_id, run_id: runId, skill: request.skill };
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
-  const recorder = new TurnRecorder(elapsed);
+  const reasoningLog = config.reasoningLog ? new ReasoningLog(
+    join(config.runRoot, request.task_id, runId, "trace", "reasoning.jsonl"),
+    () => log(identity, "agent reasoning log write failed"),
+  ) : undefined;
+  const recorder = new TurnRecorder(elapsed, reasoningLog);
   const startup: { workspace_ms?: number; prepare_ms?: number; session_ms?: number; images?: ImageBatch } = {};
   let agentStart: number | undefined;
   const documents = new Set<string>();
@@ -211,6 +216,7 @@ export async function runAgent(
     const cleanup = await Promise.allSettled([abortSession, prepared?.close()]);
     unsubscribe?.();
     session?.dispose();
+    await recorder.close();
     trace.ended_at = new Date().toISOString();
     if (workspace) {
       await writeFile(join(workspace, "trace", "run.json"), JSON.stringify(trace, null, 2)).catch(() => {

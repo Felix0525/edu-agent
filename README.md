@@ -148,9 +148,10 @@ data/runs/<task_id>/<run_id>/
   work/answer_sources.json  导出时记录每个非作文作答项的来源、匹配状态及依据
   delivery/            正式导出的 result.json 与 report.html
   trace/run.json       运行总计、模型参数、逐轮时间和用量、工具摘要、状态及 Skill 哈希
+  trace/reasoning.jsonl  可选，逐轮记录模型服务返回的思考文本，仅调试时开启
 ```
 
-日志记录元数据和错误码。模型负载、工具参数、工具返回、Python 原始 stderr 和认证信息留在日志之外。使用 `npm test` 执行集成测试，测试只调用本机 SSE 模型替身，使用真实的 Pi、Python 裁图和导出工具。安装 requirements.txt 后，用 `python -m unittest discover -s tests` 单独验证纸面几何测量。
+进度日志记录元数据和错误码。模型负载、工具原始参数、工具返回、Python 原始 stderr 和认证信息留在进度日志之外。使用 `npm test` 执行集成测试，测试只调用本机 SSE 模型替身，使用真实的 Pi、Python 裁图和导出工具。安装 requirements.txt 后，用 `python -m unittest discover -s tests` 单独验证纸面几何测量。
 
 ### 逐轮记录
 
@@ -160,6 +161,23 @@ data/runs/<task_id>/<run_id>/
 - `model_duration_ms` 从请求开始计到模型回复结束。`duration_ms` 包含本轮工具耗时。多个工具可能并行，不能把各工具时长相加当作整轮耗时。
 - 每轮 `usage.input` 已扣除 `cacheRead` 和 `cacheWrite`。`usage.output` 已包含 `reasoning`。思考用量未上报时为 `null`，明确为零时保留 `0`。没有可用用量时 `usage_reported=false` 且 `usage=null`。
 - `turns[].tools[]` 按调用关联起止时间和状态，`args` 与 `result` 只记录白名单摘要，如参考资料名、页码、裁片、检测类别和候选数量、写入字节数、校验问题数。缺少 SDK 执行耗时时省略工具的 `duration_ms`。记录不保存原始参数、返回正文、图片、思考内容或文件路径。
+
+#### 调试时保留模型返回的思考文本
+
+在 `.env` 设置 `RUN_REASONING_LOG=true` 后重启服务。Docker 部署需用新镜像和更新后的环境文件重新创建容器。默认值为 `false`，与 `RUN_PROGRESS_LOG` 无关。每轮工具执行结束后按顺序追加一行 JSON 到本次运行的 `trace/reasoning.jsonl`，按 `turn` 对应 `run.json` 的 `turns[].index`。普通日志、HTTP 响应和交付文件不增加该调试内容。
+
+| 字段 | 含义 |
+|---|---|
+| `status` | `text` 收到正文，`tokens_only` 仅有正数用量，`zero` 用量明确为零且无正文，`unknown` 未收到正文且缺少有效思考用量。 |
+| `reasoning_text`、`reasoning_chars` | 按流式片段顺序拼接的文本和 Unicode 码点数。每个片段只取 `reasoning_content`、`reasoning`、`reasoning_text` 中首个非空字符串。没有正文时分别为 `null` 和 0。 |
+| `reasoning_tokens` | 服务端报告的思考 token 数，未知为 `null`。仅有用量时无法还原正文。 |
+| `reasoning_start_ms`、`reasoning_end_ms` | 首、末段正文到达时距任务开始的毫秒数。未收到时为 `null`。两者之差无法代表服务端完整推理耗时。 |
+| `tools`、`stop_reason`、`retry_attempt` | 本轮工具名和参数白名单摘要、停止原因、Pi 自动重试序号。工具返回内容在后续轮次才可用。 |
+| `interrupted` | 模型报错、取消或缺少轮次结束事件时为 `true`，已收到的文本可能不完整。 |
+
+服务正常退出任务时会等待写入完成。进程被强制终止时，仍在内存中的片段可能丢失。写入失败只记录 `agent reasoning log write failed`，不终止业务任务。
+
+文本可能含试题、答案或个人信息。Linux 下以 `0600` 创建文件，挂载目录也应限制访问。建议调试数据保留 7 天，由运行目录的归档策略负责清理。关闭开关只停止新记录，不删除已有文件。
 
 #### 图片处理记录
 

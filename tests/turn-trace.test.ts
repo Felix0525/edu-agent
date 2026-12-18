@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { ReasoningLog } from "../src/agent/reasoning-log.js";
 import { TurnRecorder } from "../src/agent/turn-trace.js";
 import { imageEnd, imageStart, requestImages } from "../src/agent/image-trace.js";
 import { paperArgs, paperResult } from "../src/tools/paper-trace.js";
@@ -114,6 +118,62 @@ test("failed and retried turns distinguish missing usage, missing reasoning and 
   assert.equal(retry.usage?.reasoning, 0);
   assert.equal(last.retry_attempt, undefined);
   assert.equal(last.usage?.reasoning, null);
+});
+
+test("reasoning rows isolate retries, prefer one alias per chunk and retain a partial last turn", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "edu-agent-reasoning-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "reasoning.jsonl");
+  let now = 10;
+  const recorder = new TurnRecorder(() => now, new ReasoningLog(path, () => assert.fail("write failed")));
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ choices: [{ delta: { reasoning_content: "甲", reasoning: "duplicate" } }] });
+  now = 20;
+  recorder.chunk({ choices: [{ delta: { reasoning: "乙", reasoning_text: "duplicate" } }] });
+  recorder.assistant({ stopReason: "error", usage });
+  recorder.end();
+  recorder.retry(1);
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ usage: { completion_tokens: 2, reasoning_tokens: 0 } });
+  recorder.assistant({ stopReason: "stop", usage });
+  recorder.end();
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ choices: [{ delta: { reasoning_content: {}, reasoning_opaque: secret, content: secret } }] });
+  recorder.assistant({ stopReason: "stop", usage });
+  recorder.end();
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ choices: [{ delta: { reasoning_text: "🧪" } }] });
+  await recorder.close();
+  const file = await readFile(path, "utf8");
+  if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o077, 0);
+  assert(!file.includes(secret) && !file.includes("duplicate"));
+  const rows = file.trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => [row.turn, row.status, row.retry_attempt, row.interrupted, row.reasoning_text]), [
+    [1, "text", null, true, "甲乙"], [2, "zero", 1, false, null],
+    [3, "unknown", null, false, null], [4, "text", null, true, "🧪"],
+  ]);
+  assert.equal(rows[0].reasoning_start_ms, 10);
+  assert.equal(rows[0].reasoning_end_ms, 20);
+  assert.equal(rows[1].reasoning_tokens, 0);
+  assert.equal(rows[2].reasoning_tokens, null);
+  assert.equal(rows[3].reasoning_chars, 1);
+  assert.equal(rows[3].stop_reason, null);
+  assert(!JSON.stringify(recorder.turns).includes("甲"));
+
+  // An existing file should be left untouched and a debug I/O failure reported only once.
+  let failures = 0;
+  const second = new TurnRecorder(() => now, new ReasoningLog(path, () => { failures++; }));
+  for (let i = 0; i < 2; i++) {
+    second.start();
+    second.end();
+  }
+  await second.close();
+  assert.equal(failures, 1);
+  assert.equal(await readFile(path, "utf8"), file);
 });
 
 test("paper summaries keep allowlisted structure and counts, even with malformed parameters", () => {

@@ -33,7 +33,7 @@ type MockBody = {
   max_tokens: number;
 };
 
-function sendSse(reply: ServerResponse, result: string | ToolCall[], reportedUsage: object = usage) {
+function sendSse(reply: ServerResponse, result: string | ToolCall[], reportedUsage: object = usage, reasoning: string[] = []) {
   reply.setHeader("content-type", "text/event-stream");
   const isText = typeof result === "string";
   const delta = isText ? { role: "assistant", content: result } : {
@@ -45,6 +45,9 @@ function sendSse(reply: ServerResponse, result: string | ToolCall[], reportedUsa
   };
   const base = { id: "local", object: "chat.completion.chunk", created: 1, model: "fixture-model" };
   for (const chunk of [
+    ...reasoning.map(reasoning_content => ({
+      ...base, choices: [{ index: 0, delta: { reasoning_content }, finish_reason: null }],
+    })),
     { ...base, choices: [{ index: 0, delta, finish_reason: null }] },
     { ...base, choices: [{ index: 0, delta: {}, finish_reason: isText ? "stop" : "tool_calls" }] },
     { ...base, choices: [], usage: reportedUsage },
@@ -253,7 +256,7 @@ test("turns record effective frame measurements and provider tokens without logg
     const { measurements } = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
     assert.deepEqual(measurements[0].candidates.map((row: { kind: string }) => row.kind), ["frame", "frame", "frame"]);
     assert(measurements[1].candidates.every((row: { kind: string }) => row.kind === "line"));
-    sendSse(reply, "private-model-output", { ...usage, completion_tokens_details: { reasoning_tokens: 0 } });
+    sendSse(reply, "private-model-output", { ...usage, completion_tokens_details: { reasoning_tokens: 0 } }, ["private-debug"]);
   });
   const input = { ...request.input, paper_images: [{ mime_type: "image/jpeg", data }] };
   const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
@@ -262,7 +265,8 @@ test("turns record effective frame measurements and provider tokens without logg
   assert(!("turns" in response.json()));
   const file = join(runRoot, request.task_id, response.json().run_id, "trace/run.json");
   const text = await readFile(file, "utf8");
-  for (const value of [data.slice(0, 64), "private-model-output", request.input.instruction, testKey, "marked_view"]) {
+  assert.deepEqual(await readdir(join(file, "..")), ["run.json"]);
+  for (const value of [data.slice(0, 64), "private-model-output", "private-debug", request.input.instruction, testKey, "marked_view"]) {
     assert(!text.includes(value));
   }
   const trace = JSON.parse(text);
@@ -290,6 +294,66 @@ test("turns record effective frame measurements and provider tokens without logg
   assert.deepEqual(detect.result.regions[0].candidate_counts, { frame: 3 });
   assert(detect.started_ms >= measurement.model_end_ms && detect.ended_ms <= measurement.ended_ms);
   assert.deepEqual(last.tools, []);
+});
+
+test("reasoning debug log is opt-in, separate and available before the next turn ends", async (t) => {
+  assert.equal(loadConfig({}).reasoningLog, false);
+  assert.throws(() => loadConfig({ RUN_REASONING_LOG: "yes" }), /Invalid RUN_REASONING_LOG/);
+  const lines: string[] = [];
+  const secondRequest = Promise.withResolvers<ServerResponse>();
+  let step = 0;
+  const { app, runRoot } = await fixture(t, {
+    reasoningLog: loadConfig({ RUN_REASONING_LOG: "true" }).reasoningLog, progressLog: true,
+  }, (_body, reply) => {
+    if (++step === 1) {
+      sendSse(reply, [["write", { path: "work/debug.txt", content: "private-tool" }]],
+        { ...usage, completion_tokens_details: { reasoning_tokens: 5 } }, ["private-debug\n", "第二段"]);
+    } else secondRequest.resolve(reply);
+  }, { stream: { write: (line: string) => { lines.push(line); } } });
+
+  const pending = app.inject({ method: "POST", url, payload: request });
+  const reply = await Promise.race([secondRequest.promise, pending.then(response => assert.fail(response.body))]);
+  const run = lines.map(line => JSON.parse(line)).find(event => event.run_id);
+  const dir = join(runRoot, request.task_id, run.run_id, "trace");
+  const file = join(dir, "reasoning.jsonl");
+  try {
+    // The append runs independently of the Pi request loop.
+    let first = "";
+    for (let i = 0; i < 100 && !first.endsWith("\n"); i++) {
+      first = await readFile(file, "utf8").catch(() => "");
+      if (!first.endsWith("\n")) await delay(10);
+    }
+    assert.equal(JSON.parse(first).reasoning_text, "private-debug\n第二段");
+  } finally {
+    sendSse(reply, "private-answer", { ...usage, completion_tokens_details: { reasoning_tokens: 3 } });
+  }
+  const response = await pending;
+  assert.equal(response.statusCode, 422); // No delivery. Both turns must survive.
+  const serialized = await readFile(file, "utf8");
+  const trace = await readFile(join(dir, "run.json"), "utf8");
+  const rows = serialized.trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.equal(rows.length, 2);
+  const [first, second] = rows;
+  assert.equal(first.turn, 1);
+  assert.equal(first.status, "text");
+  assert.equal(first.stop_reason, "toolUse");
+  assert.equal(first.reasoning_tokens, 5);
+  assert.equal(first.reasoning_chars, 17);
+  assert.deepEqual(first.tools, [{ tool: "write", args: { is_draft: false, content_bytes: 12 } }]);
+  const turn = JSON.parse(trace).turns[0];
+  assert(first.reasoning_start_ms >= turn.request_ms && first.reasoning_end_ms >= first.reasoning_start_ms);
+  assert(first.reasoning_end_ms <= turn.model_end_ms);
+  assert.equal(second.turn, 2);
+  assert.equal(second.status, "tokens_only");
+  assert.equal(second.reasoning_tokens, 3);
+  assert.equal(second.reasoning_text, null);
+  assert.equal(second.reasoning_start_ms, null);
+  assert.equal(second.reasoning_end_ms, null);
+  assert.deepEqual(second.tools, []);
+  for (const output of [trace, response.body, lines.join("")]) assert(!output.includes("private-debug"));
+  for (const value of [testKey, png, "private-tool", "private-answer", request.input.instruction]) {
+    assert(!serialized.includes(value));
+  }
 });
 
 test("image trace separates startup, Python, Pi and repeated provider attachments", async (t) => {

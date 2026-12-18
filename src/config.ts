@@ -13,21 +13,24 @@ function integer(env: NodeJS.ProcessEnv, name: string, fallback: number, max: nu
   return value;
 }
 
+function flag(env: NodeJS.ProcessEnv, name: string) {
+  const value = env[name] ?? "false";
+  if (value !== "true" && value !== "false") throw new Error(`Invalid ${name}`);
+  return value === "true";
+}
+
 export function loadConfig(env = process.env) {
   const thinking = env.MODEL_THINKING ?? "high";
   if (thinking !== "off" && thinking !== "low" && thinking !== "medium" && thinking !== "high") {
     throw new Error("Invalid MODEL_THINKING");
-  }
-  const progressLog = env.RUN_PROGRESS_LOG ?? "false";
-  if (progressLog !== "true" && progressLog !== "false") {
-    throw new Error("Invalid RUN_PROGRESS_LOG");
   }
   return {
     host: env.HOST ?? "127.0.0.1",
     port: integer(env, "PORT", 3000, 65535),
     runRoot: resolve(env.RUN_ROOT ?? resolve(projectRoot, "data/runs")),
     timeout: integer(env, "RUN_TIMEOUT_MS", 1800000, 2_147_483_647),
-    progressLog: progressLog === "true",
+    progressLog: flag(env, "RUN_PROGRESS_LOG"),
+    reasoningLog: flag(env, "RUN_REASONING_LOG"),
     concurrency: integer(env, "MAX_CONCURRENT_RUNS", 2, 100),
     python: env.PYTHON || "python",
     key: env.ARK_API_KEY?.trim(),
