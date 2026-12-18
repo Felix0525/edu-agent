@@ -12,6 +12,8 @@
 
 用 `write` 将完整的 JSON 对象一次写入本轮 `work/draft.json`。再次调用 `write` 会覆盖原稿。每个 `question` 和每个 `answer` 另起一行，特别长的记录可在字段之间再换行。只去掉字符串外多余的空格和缩进，保留字符串内的空白，文本换行用 `\n` 转义。完整写出所有应填字段，包括按约定填 `""`、`[]` 或 `null` 的字段。
 
+文本中若使用 LaTeX，每个公式写成 `$...$`，两端各用一个 `$`。JSON 字符串中的反斜杠须转义，例如 `"已知 $x=\\frac{1}{2}$，求 $x^2$。"`。答案卷匹配状态为 `matched` 时，`raw_answer` 与 `standard_answer` 的公式写法和分隔符也须完全一致。
+
 以下两项按输入独立判断，均满足时同时填写。
 
 - 仅在[答题卡模式](question-card.md)下，每个 `answer` 必填 `answer_position_type`、`option_codes` 和 `answer_location_desc`，正式结果包含这三个字段。[作答位置描述](question-card.md#作答位置描述)是独立描述卡面位置的非空字符串，与 `answer_stem` 分开填写。

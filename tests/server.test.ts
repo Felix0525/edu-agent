@@ -375,6 +375,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       assert.match(prompt, /手写.*只辅助定位/);
       assert.match(prompt, /没有答案卷.*自主求解/);
       assert.match(prompt, /紧凑 JSON 对象.*每道题和每个作答项另起一行/);
+      assert(prompt.includes("每个公式两端各写一个 $，格式为 $...$"));
       assert(!JSON.stringify(body.tools.find(t => t.function.name === "patch_draft")).includes("answer_location_desc"));
       assert(!body.tools.some(({ function: f }) => f.name === "read_reference_image"));
       assert(!body.tools.some(({ function: f }) => /^(bash|powershell|edit)$/.test(f.name)));

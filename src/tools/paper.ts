@@ -235,6 +235,7 @@ export async function preparePaper(
           + "明确缺答才自主求解，模糊或冲突经局部复核仍不确定时留空。草稿每个非作文 answer 填临时 answer_source 对象。"
         : "本轮没有答案卷，依据题面自主求解。",
       "依据最终采用的答案和题意生成解析、易错点与适用的评阅规则，不编造依据。",
+      "所有文本字段中，若使用 LaTeX，每个公式两端各写一个 $，格式为 $...$。只包裹公式本身。",
       cards.length || answers.length ? "可用 read_reference_image 查阅参考图或局部裁片。" : "",
       mineruPages.length || yoloPages.length ? "本轮附有辅助证据缓存，需要时可调用 collect_input_aux_evidence。" : "",
       `交付参数为 ${JSON.stringify(policy)}。草稿保存到 work/draft.json，使用单个紧凑 JSON 对象，`
