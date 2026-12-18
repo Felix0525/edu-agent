@@ -80,10 +80,11 @@ export function paperArgs(tool: string, raw: unknown, workspace: string, documen
     case "patch_draft":
       return {
         update_count: list(args.updates).length,
-        updates: list(args.updates).slice(0, 64).map(fields).map(row => ({
-          ...numbers(row, "question_id", "answer_index"),
-          fields: patchFields.filter(key => Object.hasOwn(fields(row.fields), key)),
-        })),
+        updates: list(args.updates).slice(0, 64).map(fields).map(row =>
+          Object.hasOwn(row, "question_fields")
+            ? { ...numbers(row, "question_id"), question_fields: Object.hasOwn(fields(row.question_fields), "type") ? ["type"] : [] }
+            : { ...numbers(row, "question_id", "answer_index"),
+                fields: patchFields.filter(key => Object.hasOwn(fields(row.fields), key)) }),
       };
     case "move_draft_questions":
       return {
@@ -121,6 +122,10 @@ export function paperResult(tool: string, raw: unknown, failed: boolean): Fields
       error_count: integer(body.error_count) ? body.error_count : list(body.errors).length,
       warning_count: list(body.warnings).length,
     });
+    const missing = list(body.errors).slice(0, 25).map(fields)
+      .filter(error => error.code === "missing_essay_type")
+      .map(error => fields(error.update).question_id).filter(integer);
+    if (missing.length) result.missing_essay_type = missing;
   }
   if (tool === "collect_input_aux_evidence") {
     result.input_images = list(body.input_images).map(fields).map(page => ({

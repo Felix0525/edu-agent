@@ -190,6 +190,10 @@ class ResetTools(PaperTools):
             "fields": {"type": "object", "minProperties": 1, "additionalProperties": False,
                        "properties": self.patch_fields},
         })
+        question_patch = review_record({
+            "question_id": INPUT_INDEX,
+            "question_fields": review_record({"type": {"enum": ["作文题"]}}),
+        })
         (self.workspace/"allow-empty-and-shared").touch()
         kinds = {**array({"enum": list(paper.DETECTION_KINDS + paper.MEASUREMENT_KINDS)}), "minItems": 1}
         self.specs={
@@ -199,7 +203,7 @@ class ResetTools(PaperTools):
             "read_aux_evidence":("按原图题区或证据区域编号读取已经采集的 OCR、YOLO 和可选裁片。未采集时返回状态，不调用外部服务。",
                                   {"plan": image_plan(), "evidence_ids": {**array(STRING), "minItems": 1, "maxItems": 32},
                                    **ATTACHMENTS}, ()),
-            "read_image":("读取整张原图或局部裁片。同一调用可选择多个区域，并按需放大。",
+            "read_image":(f"读取整张原图或局部裁片。可一次查看多个区域，每个 plan 项的 zoom 为 1–{MAX_IMAGE_ZOOM} 倍，默认 1 倍。",
                             {"plan": image_plan(zoom=ZOOM),
                              "max_images": ATTACHMENTS["max_images"]}, ("plan",)),
             "detect_image":("按需测量原图题区。矩形边界（含大框）用 frame，表格逐格用 cell，也可测横线、括号等。区域 kinds 优先，顶层 kinds 是批次默认值。",
@@ -213,8 +217,9 @@ class ResetTools(PaperTools):
                                         **ATTACHMENTS}, ("draft","plan")),
             "validate_draft":("拆分已确认的共享填空区并校验草稿，保留原文件。需要叠图时传 compare plan。",
                             {"draft":STRING,**PLAN},("draft",)),
-            "patch_draft":("按现有题目 ID 和作答索引批量修订草稿，只传变化字段，整批校验通过才写回。",
-                            {"draft": STRING, "updates": {**array(answer_patch), "minItems": 1}}, ("draft", "updates")),
+            "patch_draft":("修改已有作答项用 answer_index 和 fields。仅补作文主问题缺失的 type 时用 question_fields。整稿校验通过才写回。",
+                            {"draft": STRING, "updates": {**array({"anyOf": [answer_patch, question_patch]}),
+                                                          "minItems": 1}}, ("draft", "updates")),
             "move_draft_questions": ("按题目 ID 批量修正草稿的原图归属。校验通过后写回，按题目 ID 保持顺序，不改原图坐标。",
                                      {"draft": STRING, "moves": {**array(QUESTION_MOVE), "minItems": 1}},
                                      ("draft", "moves")),
@@ -223,7 +228,7 @@ class ResetTools(PaperTools):
         }
         if self.references:
             self.specs["read_reference_image"] = (
-                "查看语义试卷 paper 或答案卷 answer。page 在本组内从 1 开始，region 可选，仅供辨读，不能作为定位证据。",
+                f"查看语义试卷 paper 或答案卷 answer。page 在本组内从 1 开始，region 可选，顶层 zoom 为 1–{MAX_IMAGE_ZOOM} 倍，默认 1 倍。仅供辨读，不能作为定位证据。",
                 {"role": {"enum": list(self.references)}, "page": INPUT_INDEX, "region": BBOX, "zoom": ZOOM},
                 ("role", "page"))
         mode={**IMAGE_REGION,"properties":{**IMAGE_REGION["properties"],"kinds":kinds}}
@@ -389,23 +394,32 @@ class ResetTools(PaperTools):
         return paper.read(path)
 
     def patch_draft(self, args):
-        """按稳定的题目 ID 与作答索引修订草稿，校验整批后原子替换原文件。"""
+        """按题目 ID 补作文题型或按作答索引修订作答项，整批校验后原子写回。"""
 
         path = self.file(args["draft"])
         if path.suffix.lower() != ".json" or not path.is_relative_to(self.workspace):
             raise ValueError("patch_draft 的 draft 须为本轮 work 目录内的 JSON 草稿")
         original = path.read_bytes()
-        draft = self.read_draft(args["draft"])
+        draft = json.loads(original.decode("utf-8-sig"))
         updates = args["updates"]
         if not isinstance(updates, list) or not updates:
             raise ValueError("updates 须为非空数组")
 
         targets = {}
+        question_ids = set()
+        missing_types = {}
         try:
             for page in draft["input_images"]:
                 for question in page["questions"]:
+                    qid = question["id"]
+                    if type(qid) is not int or qid < 1 or qid in question_ids:
+                        raise ValueError(f"草稿中的题目 ID 无效或重复：{qid}")
+                    question_ids.add(qid)
+                    # 只依据原稿判断，不能在同一批先改作答项再用它证明主问题是作文。
+                    if self.result_protocol.missing_essay_type(question):
+                        missing_types[qid] = question
                     for answer in question["answers"]:
-                        key = question["id"], answer["index"]
+                        key = qid, answer["index"]
                         if key in targets:
                             raise ValueError(f"草稿中的题目 ID 与作答索引重复：{key}")
                         targets[key] = question, answer
@@ -418,6 +432,15 @@ class ResetTools(PaperTools):
         seen = set()
         for i, update in enumerate(updates):
             label = f"updates[{i}]"
+            if isinstance(update, dict) and "question_fields" in update:
+                if set(update) != {"question_id", "question_fields"} or update["question_fields"] != {"type": "作文题"}:
+                    raise ValueError(f"{label} 补主问题题型只传 question_id 和 question_fields={{\"type\":\"作文题\"}}")
+                qid = update["question_id"]
+                if type(qid) is not int or qid not in missing_types:
+                    raise ValueError(f"{label} 仅允许为原稿中缺少 type 且作文信息完整一致的主问题补写一次，请核对 validate_draft")
+                missing_types.pop(qid)["type"] = "作文题"
+                changes.append({"question_id": qid, "question_fields": ["type"]})
+                continue
             if not isinstance(update, dict) or set(update) != {"question_id", "answer_index", "fields"}:
                 raise ValueError(f"{label} 须包含 question_id、answer_index 和 fields")
             key = update["question_id"], update["answer_index"]

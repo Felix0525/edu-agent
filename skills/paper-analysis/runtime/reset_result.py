@@ -17,6 +17,29 @@ ANSWER_DEFAULTS={
 }
 
 
+def essay_blank_errors(answer):
+    """作文作答项的留空约束同时用于校验和判断是否允许补主问题题型。"""
+    for key in ("answer_code", "standard_answer", "correct_rule", "fallibility_error_analysis", "solve_thought"):
+        if answer.get(key) != "":
+            yield key, "作文作答位此字段须为空字符串"
+    for key in ("knowledge_points", "choice_options", "score_points"):
+        if answer.get(key) != []:
+            yield key, "作文作答位此字段须为空数组"
+
+
+def missing_essay_type(question):
+    """仅当原稿已有完整一致的作文依据且主问题没有 type 键时，允许显式补写。"""
+    answers = question.get("answers")
+    if ("type" in question or not isinstance(answers, list) or len(answers) != 1
+            or not isinstance(answers[0], dict) or answers[0].get("type") != "作文题"):
+        return False
+    answer = answers[0]
+    return (type(answer.get("index")) is int and answer["index"] == 1
+            and "answer_source" not in answer
+            and not any(paper.essay_errors({**question, "type": "作文题"}))
+            and not any(essay_blank_errors({**ANSWER_DEFAULTS, **answer})))
+
+
 def resolve_model_part(part, registry, sizes, *, answer_slot=False):
     """解析草稿的候选或裁片引用，直接原图坐标由调用方按其场景校验。"""
     ref = {key: value for key, value in part.items() if key not in {"input_image_index", "bbox"}}
@@ -167,8 +190,15 @@ def normalize(raw,sizes,policy,registry,lines,*,card_mode=False,answer_page_coun
             if not card_mode and q["question_parts"] and q["question_parts"][0]["input_image_index"]!=i:
                 problem(f"{qp}.question_parts[0].input_image_index","题干首分块须在题目起始原图")
             composition=q.get("type")=="作文题"
-            for field,reason in paper.essay_errors(q):
-                problem(f"{qp}.{field}",reason)
+            if type(q.get("id")) is int and q["id"] == number and missing_essay_type(q):
+                # 只给出可提交的更新，校验与导出均不能悄悄补值，也不要误要求作文提供答案来源。
+                issues.append({"path": f"{qp}.type", "code": "missing_essay_type",
+                               "reason": "作文主问题缺少 type。核对题意后将 update 放入 patch_draft 的 updates 数组。",
+                               "update": {"question_id": number, "question_fields": {"type": "作文题"}}})
+                composition = True
+            else:
+                for field,reason in paper.essay_errors(q):
+                    problem(f"{qp}.{field}",reason)
             raw_answers=q.get("answers")
             if composition and (not isinstance(raw_answers,list) or len(raw_answers)!=1):
                 actual=(str(len(raw_answers)) if isinstance(raw_answers,list)
@@ -215,10 +245,8 @@ def normalize(raw,sizes,policy,registry,lines,*,card_mode=False,answer_page_coun
                         if stem.strip() == "作答说明：":
                             problem(f"{ap}.answer_stem", "作答说明须包含卷面可确认的要求")
                 if composition:
-                    for key in ("answer_code","standard_answer","correct_rule","fallibility_error_analysis","solve_thought"):
-                        if a.get(key)!="":problem(f"{ap}.{key}","作文作答位此字段须为空字符串")
-                    for key in ("knowledge_points","choice_options","score_points"):
-                        if a[key]!=[]:problem(f"{ap}.{key}","作文作答位此字段须为空数组")
+                    for field, reason in essay_blank_errors(a):
+                        problem(f"{ap}.{field}", reason)
                 if isinstance(a.get("type"),str) and isinstance(a.get("standard_answer"),str):
                     try:
                         paper.check_answer_details(a, ap, subject, allow_missing_choice_options=True,

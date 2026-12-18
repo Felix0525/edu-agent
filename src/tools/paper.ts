@@ -85,6 +85,20 @@ type Reply = {
 };
 type Delivery = { status: string; json: string; html: string; digest: string; delivery_policy: unknown };
 
+// Pi coerces booleans and truncates fractions for integer schemas. A write
+// must address the exact question and answer supplied by the caller.
+function checkPatchTargets(args: unknown) {
+  const updates = args && typeof args === "object" && "updates" in args ? args.updates : undefined;
+  if (!Array.isArray(updates)) throw new Error("patch_draft 的 updates 须为数组");
+  for (const [i, row] of updates.entries()) {
+    if (!Number.isSafeInteger(row?.question_id) || row.question_id < 1
+        || ("answer_index" in row && (!Number.isSafeInteger(row.answer_index) || row.answer_index < 1))) {
+      throw new Error(`updates[${i}] 的 question_id 和提供的 answer_index 须为正整数`);
+    }
+  }
+  return args;
+}
+
 function dimensionNote(image: ImageContent, size: Dimensions) {
   return formatDimensionNote({ ...image, ...size, wasResized: true });
 }
@@ -177,6 +191,7 @@ export async function preparePaper(
         label: descriptor.name,
         description: descriptor.description,
         parameters: descriptor.inputSchema,
+        prepareArguments: descriptor.name === "patch_draft" ? checkPatchTargets : undefined,
         executionMode: "sequential",
         async execute(_id, args) {
           const reply = await mcp.request<Reply>("tools/call", { name: descriptor.name, arguments: args });

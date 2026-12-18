@@ -19,7 +19,7 @@
 - 仅在[答题卡模式](question-card.md)下，每个 `answer` 必填 `answer_position_type`、`option_codes` 和 `answer_location_desc`，正式结果包含这三个字段。[作答位置描述](question-card.md#作答位置描述)是独立描述卡面位置的非空字符串，与 `answer_stem` 分开填写。
 - 仅在有[答案卷](answer-images.md)时，每个非作文 `answer` 必填 `answer_source`，该字段仅用于草稿核查。`answer_source.raw_answer` 和 `standard_answer` 即使相同也分别完整填写。
 
-修订已有作答项中允许修改的字段用 `patch_draft`，更正题目归页用 `move_draft_questions`。修改主问题题干、材料或增删题目、作答项时，用 `write` 写回完整草稿。可修改的字段及调用方式见[工具手册](./tools.md)。
+修订已有作答字段或按校验提示补作文主问题漏写的 `type` 用 [`patch_draft`](./tools.md#patch_draft)，更正题目归页用 `move_draft_questions`。修改主问题题干、材料或增删题目、作答项时，用 `write` 写回完整草稿。
 
 ### 坐标与证据引用
 
@@ -54,6 +54,8 @@
 | 只有一个写作要求，可任选其一命题、或跨页稿纸 | 1 个作文 question、1 个 answer；所有实际书写区域属于该 answer |
 
 每个独立填写项或分别提交的答案项对应一个 `answer`，即使没有独立印刷编号或分值。明确的独立填写要求优先于语义完整性：多个独立空共同组成完整词语、句子或等式时仍分别登记；一个答案项的连续字格或多段书写区不增加 answer。`standard_answer` 只含当前填写项需要提交的内容，不包含其他独立答案或题面已给内容；`answer_parts` 仅用于该答案项的实际物理分块。具体拆合规则见[独立作答单位](slot-units.md)。没有小问编号的独立单选题也有一个 `answer`。存在明确作答要求的题必须保留其作答单位；位置缺失、答案条件不足、开放性或作文均不是删除 answer 的理由。无法确认作答要求时应核查原图；仍未解决则如实报告，不将空 `answers` 当作完整交付。
+
+英语单词填空时，`question_stem` 和 `answer_stem` 都保留题面给出的字母。例如 `the b______ of winter` 写为 `the b【第1作答位】 of winter`，`standard_answer` 填 `eginning`。把答案放回空位核对单词，避免重复或漏掉字母。若需放大，一次保留横线左端、相邻正文和笔迹起点，参照[印刷与手写对照](examples/printed-initials.md)。答案卷给出含已印前缀的整词时，按[答案卷规则](answer-images.md)记录拆取依据，同步填写 `raw_answer` 和 `standard_answer`。
 
 按卷面结构识别独立材料，例如阅读原文、资料链接或共享表格。每份材料在 `materials` 中记录一次，赋予全卷唯一的字符串 `id`。`content` 保留材料文字，纯图材料可填空字符串。`parts` 仅按阅读顺序记录原图可见的材料框，跨图的续文沿用同一材料 ID。每个作答子问的 `material_ids` 按使用顺序列出所需材料 ID，允许引用多份。同一子问内每个 ID 只出现一次。没有材料或没有引用时，对应字段填 `[]`。
 

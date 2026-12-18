@@ -216,6 +216,7 @@ data/runs/<task_id>/<run_id>/
 | 服务执行与记录 | 服务直接调用 Python MCP，通过 Pi 事件记录本轮运行元数据。 |
 | `tools/` 和运行目录 | Python 用 Pillow、NumPy 读取 `input/image/`、统一 EXIF 方向并进行取证。服务保存原文件，对有 EXIF 旋转的图提供方向一致的模型输入。Agent 可以读 Skill 资料和本轮文件，写入范围限于本轮 `work/`。 |
 | [草稿语法修复](skills/paper-analysis/references/tools.md#edit) | Pi 宿主提供受限的 `edit`，仅修复本轮 `work/draft.json` 无法解析时的结构标点。原文须精确且唯一匹配，整批修改通过语法校验后才写回。题目归属、作答字段等仍由 `validate_draft` 校验。 |
+| [草稿字段修订](skills/paper-analysis/references/tools.md#patch_draft) | `patch_draft` 按题目 ID 和作答索引修订已有作答项。校验报 `missing_essay_type` 时，还可单独补写作文主问题缺失的 `type`。整份草稿通过校验后原子写回。 |
 | `detect_image` | 有效类别含 `frame` 时，结合线对和 OpenCV 轮廓测量定位图上的矩形框。只需矩形时传 `"kinds":["frame"]`，逐格测量用 `cell`。普通试卷和答题卡使用同一算法，作答归属由模型依据原图判断。 |
 | MinerU / YOLO | HTTP 入参支持预置缓存，工具可通过 `PAPER_ANALYSIS_MINERU_URL` 和 `PAPER_ANALYSIS_YOLO_URL` 按需补采。 |
 | 独立解题、验收与渲染 | 主 Session 自主取证、解题和复核。Python 的 `reset_result.py` 与 `shared_answer_regions.py` 负责草稿校验和共享区域拆分。服务用 `export_final_result` 的 `ready` 回执、交付策略、摘要和实际文件判定本轮是否交付。 |

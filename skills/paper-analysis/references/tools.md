@@ -28,7 +28,7 @@
 |---|---|
 | 首次写入或整体替换草稿 | `write` |
 | 修复导致草稿无法解析的 JSON 结构标点 | `edit`（宿主提供时） |
-| 批量修改草稿中的指定作答字段 | `patch_draft` |
+| 修改指定作答字段或补作文主问题缺失的题型 | `patch_draft` |
 | 批量移动草稿题目到对应原图 | `move_draft_questions` |
 | 校验草稿结构，按需生成叠图 | `validate_draft` |
 | 根据草稿和复核记录导出 JSON 与 HTML | `export_final_result` |
@@ -158,7 +158,7 @@
 
 #### `write`
 
-按[输出约定](./output.md#草稿写法与证据引用)将完整 JSON 对象写入 `work/draft.json`。每次 `write` 都会覆盖原文件。改主问题题干、材料正文或增删作答项时，写回包含全部未改内容的完整草稿。仅修改已有作答项的指定字段时用 `patch_draft`，只调整题目归页时用 `move_draft_questions`。
+按[输出约定](./output.md#草稿写法与证据引用)将完整 JSON 对象写入 `work/draft.json`。每次 `write` 都会覆盖原文件。改主问题题干、材料正文或增删作答项时，写回包含全部未改内容的完整草稿。可局部修订的字段见 [`patch_draft`](#patch_draft)，只调整题目归页时用 `move_draft_questions`。
 
 #### `edit`
 
@@ -174,7 +174,17 @@
 
 #### `patch_draft`
 
-必填 `draft` 和非空数组 `updates`。每个更新对象必填：
+必填 `draft` 和非空数组 `updates`。主问题补写和作答项修订用不同的更新对象，可在同一批提交。整份草稿校验通过才写回。
+
+**补作文主问题题型。** `validate_draft` 报 `missing_essay_type` 时，核对原题确实是作文，将错误中的 `update` 原样放入 `updates`。以下示例补写 ID 为 21 的主问题。
+
+```json
+{"draft":"work/draft.json","updates":[{"question_id":21,"question_fields":{"type":"作文题"}}]}
+```
+
+该对象只传 `question_id` 和 `question_fields`。仅当原稿主问题没有 `type` 键、作文体裁和标题合法、唯一作答项已为作文题且符合留空要求时可补一次。已有 `type` 不能覆盖，其他主问题字段不能修改。
+
+**修订已有作答项。** 每个作答项更新对象包含以下字段。
 
 | 字段 | 类型与含义 |
 |---|---|
@@ -228,7 +238,7 @@
 {"draft":"work/draft.json","plan":[{"mode":"compare","input_image_index":1,"region":[100,200,900,450]}],"images":"marked","max_images":1}
 ```
 
-JSON 无法解析时先按 [`edit`](#edit) 的说明修复。返回 `invalid` 时按字段路径核对，有 `details` 时读取完整错误清单。`patch_draft` 会校验整份草稿。若错误都在可改的作答字段内，在同一批更新中修正，否则按错误类型调整归页或重写完整草稿。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
+JSON 无法解析时先按 [`edit`](#edit) 的说明修复。返回 `invalid` 时按字段路径核对，有 `details` 时读取完整错误清单。若错误都能用 [`patch_draft`](#patch_draft) 修订，在同一批更新中修正，否则按错误类型调整归页或重写完整草稿。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
 
 #### `export_final_result`
 

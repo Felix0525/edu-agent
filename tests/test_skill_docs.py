@@ -43,6 +43,17 @@ class SkillDocsTests(unittest.TestCase):
         self.assertTrue(answer["correct_rule"].strip())
         self.assert_reviewable(draft)
 
+    def test_printed_initials_complete_each_word_exactly_once(self):
+        text = (SKILL / "references/examples/printed-initials.md").read_text(encoding="utf-8")
+        rows = [re.findall(r"`([^`]+)`", line) for line in text.splitlines() if line.startswith("|") and "【" in line]
+        self.assertEqual(len(rows), 3)
+        for (stem, target, answer), expected in zip(rows, [
+            "the beginning of winter", "in need with their study", "the beginning of winter",
+        ]):
+            self.assertEqual(stem.replace("______", "【第1作答位】"), target)
+            self.assertEqual(target.replace("【第1作答位】", answer), expected)
+        self.assertEqual([answer for _, _, answer in rows], ["eginning", "eed", "beginning"])
+
     def test_card_with_only_printed_section_and_number(self):
         answer = {
             "index": 1, "input_image_index": 1, "type": "填空题",

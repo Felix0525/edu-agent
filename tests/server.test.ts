@@ -527,21 +527,36 @@ test("essay questions and answers both return 作文题 with genre and title on 
     subject: "语文", materials: [], input_images: [{ input_image_index: 1, questions: items }],
   }) }];
   const review = { input_images: [{ input_image_index: 1, coverage_evidence: "fixture" }] };
+  const update = { question_id: 4, question_fields: { type: "作文题" } };
   const steps: ToolCall[] = [
     writeDraft(invalid), ["validate_draft", { draft }], ["export_final_result", { draft, review }],
-    writeDraft(questions), ["export_final_result", { draft, review }],
+    writeDraft([...questions.slice(0, 3), invalid[3]]), ["validate_draft", { draft }],
+    ["patch_draft", { draft, updates: [{ ...update, question_id: 4.7 }] }],
+    ["patch_draft", { draft, updates: [update] }], ["export_final_result", { draft, review }],
   ];
   let step = 0;
   const { app } = await fixture(t, {}, (body, reply) => {
-    if (step === 2 || step === 3) {
+    if (step === 2 || step === 3 || step === 5) {
       const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
       assert.equal(report.status, "invalid");
-      assert.deepEqual(report.errors.map((error: { path: string }) => error.path), [
+      const otherErrors = step === 5 ? [] : [
         "questions[0].answers[0].type", "questions[0].essay_genre",
         "questions[1].essay_genre", "questions[1].essay_title",
         "questions[2].answers[0].type", "questions[2].essay_title",
-        "questions[3].answers[0].type", "questions[3].essay_genre", "questions[3].essay_title",
-      ].map(path => `input_images[0].${path}`));
+      ];
+      assert.deepEqual(report.errors.map((error: { path: string }) => error.path),
+        [...otherErrors, "questions[3].type"].map(path => `input_images[0].${path}`));
+      const missing = report.errors.at(-1);
+      assert.equal(missing.code, "missing_essay_type");
+      assert.deepEqual(missing.update, update);
+    }
+    if (step === 6) {
+      assert.match(String(body.messages.findLast(m => m.role === "tool")?.content), /question_id.*正整数/);
+    }
+    if (step === 7) {
+      const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+      assert.equal(report.status, "patched");
+      assert.deepEqual(report.changes, [{ question_id: 4, question_fields: ["type"] }]);
     }
     sendSse(reply, step < steps.length ? [steps[step++]] : "done");
   });

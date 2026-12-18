@@ -194,10 +194,18 @@ test("paper summaries keep allowlisted structure and counts, even with malformed
   assert.deepEqual(JSON.parse(JSON.stringify(detected)).regions, [{ candidate_count: 2, candidate_counts: { frame: 1 } }]);
   const patch = args("patch_draft", { updates: [
     { question_id: 1, answer_index: 2, fields: { standard_answer: secret, [secret]: secret } },
+    { question_id: 21, question_fields: { type: secret, [secret]: secret } },
   ] });
-  assert.deepEqual(patch.updates, [{ question_id: 1, answer_index: 2, fields: ["standard_answer"] }]);
-  const validation = result("validate_draft", { status: "invalid", errors: [secret], error_count: 30 });
+  assert.deepEqual(patch.updates, [
+    { question_id: 1, answer_index: 2, fields: ["standard_answer"] },
+    { question_id: 21, question_fields: ["type"] },
+  ]);
+  const validation = result("validate_draft", { status: "invalid", errors: [
+    secret, { code: "missing_essay_type", reason: secret, update: { question_id: 21 } },
+    { code: "missing_essay_type", update: { question_id: secret } },
+  ], error_count: 30 });
   assert.equal(validation.error_count, 30);
+  assert.deepEqual(validation.missing_essay_type, [21]);
   const write = args("write", { path: "work/draft.json", content: secret });
   assert.deepEqual(write, { is_draft: true, content_bytes: Buffer.byteLength(secret) });
   const edit = args("edit", { path: secret, edits: [
