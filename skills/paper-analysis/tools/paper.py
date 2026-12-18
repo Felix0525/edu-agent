@@ -1083,7 +1083,8 @@ def photos(args):
             try:
                 return yolo_evidence.collect(address,args.workspace,images,
                     int(environ.get("PAPER_ANALYSIS_YOLO_WORKERS","4")),int(environ.get("PAPER_ANALYSIS_YOLO_TIMEOUT","12")),
-                    input_image_indices=selected, source=yolo_input)
+                    input_image_indices=selected, source=yolo_input,
+                    card_mode=any(p.suffix.lower() in {".jpg", ".jpeg", ".png"} for p in (args.source / "paper").glob("*")))
             except Exception as exc:
                 return {"status":"unavailable","fallback":"visual","error":str(exc)[:500]}
         if address or yolo_input.is_dir():

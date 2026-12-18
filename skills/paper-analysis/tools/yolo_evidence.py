@@ -14,7 +14,7 @@ from uuid import uuid4
 from tools import evidence_registry, input_images, mineru_evidence
 
 ROUTE = '/model-svc/svc/infer_all/get_page_detect_boxes'
-KINDS = {0: ('bracket', 'B'), 5: ('underline', 'U')}
+KINDS = {0: ('bracket', 'B'), 5: ('underline', 'U'), 6: ('answer_sheet_option', 'O')}
 
 
 def endpoint_url(address):
@@ -104,8 +104,8 @@ def validate_boxes(rows,size):
     return sorted(set(map(tuple,out)),key=lambda b:(b[1],b[0],b[3],b[2]))
 
 
-def collect(address,workspace,images,workers=4,timeout=12,*,input_image_indices=None,source=None):
-    """采集指定原图的检测候选，沿用全卷原图索引和按图缓存。"""
+def collect(address,workspace,images,workers=4,timeout=12,*,input_image_indices=None,source=None,card_mode=False):
+    """按原图页序采集检测候选，card_mode 开启时额外读取或补采答题卡填涂选项组。"""
     by_page=dict(enumerate(images.values(),1))
     selected=by_page if input_image_indices is None else {index:by_page[index] for index in input_image_indices}
     started=monotonic()
@@ -164,7 +164,14 @@ def collect(address,workspace,images,workers=4,timeout=12,*,input_image_indices=
                     'cache_hit':cached,'requests':int(attempted),'seconds':round(monotonic()-t,3)}
         except Exception as exc:
             return {**row,'status':'unavailable','error':str(exc)[:500],'fallback':'visual','requests':int(attempted),'seconds':round(monotonic()-t,3)}
-    jobs=[(page,image,category) for page,image in selected.items() for category in KINDS]
+    jobs = []
+    for page, image in selected.items():
+        jobs.extend((page, image, category) for category in (0, 5))
+        # 旧版答题卡只提供括号和横线。未配置补采接口时，缺少第 6 类不影响已有证据状态。
+        if card_mode:
+            stem = Path(manifest[page - 1]['name']).stem
+            if address or (source is not None and (source / f'{stem}-6.json').is_file()):
+                jobs.append((page, image, 6))
     with ThreadPoolExecutor(max_workers=min(workers,len(jobs) or 1)) as pool:
         rows=list(pool.map(one,jobs))
     failed=sum(r['status']=='unavailable' for r in rows)

@@ -119,7 +119,7 @@ payload["input"]["yolo"] = {
 ```
 
 - MinerU 使用标准化页 JSON，包含 `image_sha256`、`image_size`、`lines` 和 `skipped_lines`。现有的 `table_blocks` 等附加字段一并保留。
-- YOLO 每页以 `"0"`（括号）和 `"5"`（短横线）为类别键。每项使用原缓存的 `key` 和 `boxes`，其中 `key` 包含 `schema: 1`、`image_sha256`、`size` 和数值型 `category`。
+- YOLO 每页支持 `"0"`（括号）和 `"5"`（短横线）。仅 `question_card_images` 非空时可增加 `"6"`（整组填涂选项，对应 `answer_sheet_option`）。例如 `input.yolo["1"]["6"]` 的 `key.category` 为数字 `6`，框坐标对应第一张答题卡。每项使用原缓存的 `key` 和 `boxes`，其中 `key` 包含 `schema: 1`、`image_sha256`、`size` 和数值型 `category`。
 - `image_sha256` 对应上传前的定位图字节，尺寸和坐标使用 EXIF 方向校正后的定位图坐标系。Python 工具优先使用通过校验的缓存，空行和空框也可以命中。缺失或无效的页或类别按已配置的辅助接口补采。
 
 图片和缓存均计入同一个 64 MiB 请求体上限。

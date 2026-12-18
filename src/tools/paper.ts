@@ -17,7 +17,7 @@ export interface PaperInput {
   question_card_images?: PaperImage[];
   answer_images?: PaperImage[];
   mineru?: Record<string, Evidence>;
-  yolo?: Record<string, Partial<Record<"0" | "5", Evidence>>>;
+  yolo?: Record<string, Partial<Record<"0" | "5" | "6", Evidence>>>;
   instruction?: string;
   delivery_mode?: "low" | "advanced";
   question_boxes?: boolean;
@@ -39,6 +39,13 @@ export const paperInputSchema = {
   type: "object",
   additionalProperties: false,
   required: ["paper_images"],
+  // 只有非空答题卡图组才能提供填涂选项组候选，空数组与省略均为普通试卷。
+  if: { required: ["question_card_images"], properties: { question_card_images: { type: "array", minItems: 1 } } },
+  else: {
+    properties: {
+      yolo: { type: "object", additionalProperties: { type: "object", propertyNames: { not: { const: "6" } } } },
+    },
+  },
   properties: {
     paper_images: { ...imageListSchema, minItems: 1 },
     question_card_images: imageListSchema,
@@ -53,7 +60,7 @@ export const paperInputSchema = {
       propertyNames: { pattern: "^[1-9][0-9]?$" },
       additionalProperties: {
         type: "object", additionalProperties: false,
-        properties: { "0": { type: "object" }, "5": { type: "object" } },
+        properties: { "0": { type: "object" }, "5": { type: "object" }, "6": { type: "object" } },
       },
     },
     instruction: { type: "string", maxLength: 16000 },

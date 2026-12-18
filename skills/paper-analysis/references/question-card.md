@@ -33,6 +33,7 @@
 
 - `choice_options` 记录题目实际给出的选项与内容，`option_codes` 单独记录卡上填涂编号。选择题若要求在横线上写字母，位置类型为 `underline`，`option_codes` 为 `[]`。填涂区即使已有涂黑的 B，也要保留整组选项。卡与试卷的编号不同先复查对应关系，不增删或改写任一侧的编号。
 - 有独立区域的逐项定位。同一大区允许多个小问共同书写时，分别保留各项题文、答案与评阅字段，各项使用同一完整的 `large_answer_area` 框或同序分块，在 `review.shared_areas` 登记共享依据。大区内部不按小问数均分。
+- `collect_input_aux_evidence` 返回的 `answer_sheet_option`（如 `O1-1`）是整组填涂选项的位置候选。按卡上题号、选项和相邻题边界核实归属，覆盖未涂选项。候选编号不代表题号，填涂痕迹不能作为标准答案依据。
 - 填涂区必须给出实框。确认卡上没有专属作答区时，形式填 `other`，只能用卡上实际对应的子问题文定位。两者都没有且卡上明确有该项时，保留作答项，`answer_parts` 填 `[]` 并登记 `review.no_answer_area`。复核与登记中的 `input_image_index`、`input_image_indices` 均指卡图。
 
 ## 作答位置描述

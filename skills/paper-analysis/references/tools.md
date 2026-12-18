@@ -64,7 +64,7 @@ input/
 ```
 
 - MinerU 使用 `work/mineru` 下标准化后的页 JSON，重命名为原图主文件名加 `.json`。需要 `image_sha256`、`image_size`、`lines` 和 `skipped_lines`，读入时按本轮图序设置 `input_image_index`。`*.middle.json` 为服务原始响应。
-- YOLO 使用 `work/yolo` 的检测缓存 JSON，按原图主文件名加 `-类别.json` 命名。`0` 为括号，`5` 为短横线。使用缓存中的 `key` 和 `boxes`，其中 `key` 至少包含 `schema`（值为 `1`）、`image_sha256`、`size` 和 `category`。
+- YOLO 使用 `work/yolo` 的检测缓存 JSON，按原图主文件名加 `-类别.json` 命名。`0` 为括号，`5` 为短横线。仅答题卡模式可选 `6`，例如 `yolo/000001-6.json`。其 `answer_sheet_option` 候选（如 `O1-1`）标出一题的整组填涂选项。使用缓存中的 `key` 和 `boxes`，其中 `key` 至少包含 `schema`（值为 `1`）、`image_sha256`、`size` 和 `category`。
 - 按需读取时校验原图 SHA-256 和方向校正后的尺寸。有效本地证据优先，空行或空框结果同样可以复用。缺失或无效的页或类别按接口配置补采，补采结果保存在 `work`。
 
 #### `read_aux_evidence`

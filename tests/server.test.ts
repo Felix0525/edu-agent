@@ -113,7 +113,8 @@ test("health, request validation and missing model configuration", async (t) => 
   assert.equal((await app.inject({ method: "POST", url, payload: { ...request, input } })).statusCode, 503);
 });
 
-test("preloaded MinerU and YOLO caches are reused by page and invalid entries fall back individually", async (t) => {
+/** 将辅助接口指向本机替身，记录调用路径并在用例结束时恢复环境。 */
+async function monitorAuxiliaryCalls(t: TestContext) {
   const serviceCalls: string[] = [];
   const auxiliary = httpServer((req, reply) => {
     serviceCalls.push(req.url ?? "");
@@ -137,6 +138,51 @@ test("preloaded MinerU and YOLO caches are reused by page and invalid entries fa
     auxiliary.closeAllConnections();
     await new Promise<void>((resolve) => auxiliary.close(() => resolve()));
   });
+  return serviceCalls;
+}
+
+test("question cards reuse YOLO categories 0, 5 and 6 without auxiliary requests", async (t) => {
+  const serviceCalls = await monitorAuxiliaryCalls(t);
+  const image_sha256 = createHash("sha256").update(Buffer.from(png, "base64")).digest("hex");
+  const cache = (category: number, boxes: number[][] = []) => ({
+    key: { schema: 1, image_sha256, size: [40, 40], category }, boxes,
+  });
+  const bbox = [3, 8, 37, 19];
+  const options = cache(6, [bbox]);
+  const input = {
+    paper_images: [{ mime_type: "image/png", data: tall }],
+    question_card_images: request.input.paper_images,
+    mineru: { "1": { image_sha256, image_size: [40, 40], lines: [], skipped_lines: 0 } },
+    yolo: { "1": { "0": cache(0), "5": cache(5), "6": options } },
+  };
+  let step = 0;
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+    if (++step === 1) return sendSse(reply, [["collect_input_aux_evidence", {}]]);
+    const result = body.messages.findLast(m => m.role === "tool")?.content;
+    const { yolo } = JSON.parse(String(result)).input_images[0];
+    assert.deepEqual(yolo.categories.map((row: { category: number; cache_hit: boolean; requests: number }) =>
+      [row.category, row.cache_hit, row.requests]), [[0, true, 0], [5, true, 0], [6, true, 0]]);
+    assert.deepEqual(yolo.candidates, [{ id: "O1-1", kind: "answer_sheet_option", bbox }]);
+    sendSse(reply, "done");
+  });
+  const ordinary = { ...request.input, yolo: input.yolo };
+  for (const invalid of [ordinary, { ...ordinary, question_card_images: [] }]) {
+    const response = await app.inject({ method: "POST", url, payload: { ...request, input: invalid } });
+    assert.equal(response.statusCode, 400, response.body);
+  }
+  assert.equal(step, 0);
+  const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+  // 模型替身仅采集证据，不导出正式结果。
+  assert.equal(response.statusCode, 422, response.body);
+  assert.equal(response.json().error.code, "NO_DELIVERY");
+  assert.equal(step, 2);
+  assert.deepEqual(serviceCalls, []);
+  const file = join(runRoot, request.task_id, response.json().run_id, "input", "yolo", "000001-6.json");
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), options);
+});
+
+test("preloaded MinerU and YOLO caches are reused by page and invalid entries fall back individually", async (t) => {
+  const serviceCalls = await monitorAuxiliaryCalls(t);
   const image_sha256 = createHash("sha256").update(Buffer.from(png, "base64")).digest("hex");
   const line = { id: "L1", text: "cached line", bbox: [1, 2, 15, 10] };
   const mineru = { image_sha256, image_size: [40, 40], lines: [line], skipped_lines: 0 };
