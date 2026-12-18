@@ -825,7 +825,8 @@ def detect(image, region, crop, kinds, *, font_height=None):
     """返回与当前裁片一一对应的 CV 几何候选。"""
     candidates = []
     if "line" in kinds or "frame" in kinds:
-        candidates.extend(mark for mark in image_geometry.proposals(image, crop, [], region, fine=True)
+        candidates.extend(mark for mark in image_geometry.proposals(image, crop, [], region, fine=True,
+                                                                    include_frames="frame" in kinds)
                           if mark["kind"] in kinds)
     if "brackets" in kinds or "printed_brackets" in kinds:
         gray = np.asarray(crop.convert("L"))

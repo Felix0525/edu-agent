@@ -60,6 +60,103 @@ def closed_frames(gray, lines, unit):
     return frames
 
 
+def _supported_edges(ink, box):
+    """在原始墨迹上分别检查四边。窄带允许边线轻微倾斜。"""
+    x, y, r, b = box
+    tile = ink[y:b, x:r]
+    if not tile.size:
+        return False
+    for plane in (tile, tile.T):
+        depth = min(max(1, plane.shape[0] // 4), max(4, min(24, round(plane.shape[1] * .025))))
+        for edge in (plane[:depth], plane[::-1][:depth]):
+            # 靠边也须有实线，防止把裁片内侧的相邻行误当成裁切处的边。
+            if edge[:4].max(axis=0).mean() < .12 or edge.max(axis=0).mean() < .84:
+                return False
+    return True
+
+
+def _frame_contours(cv2, mask, ink, minimum, *, repaired=False):
+    """按连通边框组织内部空洞。共边区可分开，密集网格只补外框，逐格测量交给 cell。"""
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    groups = {}
+    for i, contour in enumerate(contours):
+        parent = int(hierarchy[0, i, 3])
+        if parent < 0:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        if min(w, h) >= minimum // 2 and cv2.contourArea(contour) >= .72 * w * h:
+            groups.setdefault(parent, []).append([x, y, x + w, y + h])
+    for parent, children in groups.items():
+        x, y, w, h = cv2.boundingRect(contours[parent])
+        outer = [x, y, x + w, y + h]
+        # 同一框内密排的小格（表格、田字格、考号栏）不逐一转成 frame。
+        dense = len(children) >= 6 and sum(min(r - a, b - t) <= minimum * 4
+                                            for a, t, r, b in children) >= len(children) * .75
+        # 经过较长距离补线的小孔可能来自相邻文字，补线只用于长边框。
+        minimum_side = minimum * 1.5 if repaired else minimum
+        for box in children:
+            short = min(box[2] - box[0], box[3] - box[1])
+            if short >= minimum_side and not (dense and short <= minimum * 4) and _supported_edges(ink, box):
+                yield box, False
+        # 补断线时相邻框可能被连在一起，不能把拼出的外轮廓当作新框。
+        if (not repaired and min(w, h) >= minimum and cv2.contourArea(contours[parent]) >= .80 * w * h
+                and _supported_edges(ink, outer)):
+            yield outer, dense
+
+
+def _same_frame(a, b):
+    """合并边线内外缘和双线，保留有明显间距的嵌套框。"""
+    tolerance = max(6, min(12, round(min(a[2] - a[0], a[3] - a[1]) * .05)))
+    return all(abs(u - v) <= tolerance for u, v in zip(a, b))
+
+
+def rectangular_frames(gray, legacy, size, region):
+    """补充跨尺度框。尺度取自原页；返回局部像素，统一由 detect 平移。"""
+    try:
+        import cv2
+    except ImportError:
+        return legacy  # 单独运行 Skill、未安装 OpenCV 时保留原有线对检测。
+    minimum = max(32, min(52, round(min(size) * .03)))
+    if min(gray.shape) < minimum:
+        return legacy
+    ink = (gray < 190).astype(np.uint8)
+    closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8),
+                              borderType=cv2.BORDER_REPLICATE)
+    found = list(_frame_contours(cv2, closed, ink, minimum))
+    del closed
+    # 只沿长直线方向衔接断墨，避免把一行文字连成框边。
+    strokes = np.zeros_like(ink)
+    gap = minimum | 1
+    for shape in ((1, gap), (gap, 1)):
+        kernel = np.ones(shape, np.uint8)
+        lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, kernel)
+        strokes |= cv2.morphologyEx(lines, cv2.MORPH_CLOSE, kernel, borderType=cv2.BORDER_REPLICATE)
+    grids = [box for box, dense in found if dense]
+    for box, dense in _frame_contours(cv2, strokes, ink, minimum, repaired=True):
+        if not any(area(intersection(box, grid)) >= .95 * area(box) for grid in grids):
+            found.append((box, dense))
+    # 线对法允许一段竖边缺墨。若同处已有四边完整的候选，剔除跨行或截断的弱框。
+    strong = [box for box, _ in found]
+    legacy = [box for box in legacy if _supported_edges(ink, box)
+              or not any(iou(box, other) >= .3 for other in strong)]
+    result = []
+    for box in legacy + strong:
+        x, y, r, b = box
+        # 只排除原页四周的纸边，紧贴局部裁片的真框仍可测量。
+        if (x + region[0] <= 4 and y + region[1] <= 4 and
+                r + region[0] >= size[0] - 4 and b + region[1] >= size[1] - 4):
+            continue
+        if any(_same_frame(box, other) for other in result):
+            continue
+        # 田字格中的浅色虚线有时会被线对法误配为半行框。
+        if any(abs(x - left) <= 4 and abs(r - right) <= 4 and top - 4 <= y < b <= bottom + 4
+               and b - y < .8 * (bottom - top) for left, top, right, bottom in grids):
+            if any((gray[max(0, k - 2):k + 3, x:r] < 150).any(axis=0).mean() < .85 for k in (y, b - 1)):
+                continue
+        result.append(box)
+    return result
+
+
 def bracket_candidates(gray, questions, region, size):
     """在模型识别的选择题区域找纵向反复出现的成对括号。"""
     hints = []
@@ -99,7 +196,7 @@ def bracket_candidates(gray, questions, region, size):
     return [[max(0, left - 3), y - unit // 2, min(width, right + 5), y + unit // 2] for y in ys]
 
 
-def proposals(image, crop, questions, region, fine=False):
+def proposals(image, crop, questions, region, fine=False, *, include_frames=True):
     """按可见印刷特征提供作答候选，编号与图像一一对应。"""
     gray = np.asarray(crop.convert("L"))
     height, width = gray.shape
@@ -111,11 +208,14 @@ def proposals(image, crop, questions, region, fine=False):
     lines = horizontal_lines(gray, image.width, fine=fine)
     distinct_lines = [{"kind": "line", "box": [x, max(0, y - unit), right, min(height, bottom + 4)]}
                       for x, y, right, bottom in lines]
-    frames = [{"kind": "frame", "box": box} for box in closed_frames(gray, lines, unit)]
+    frames = [{"kind": "frame", "box": box} for box in closed_frames(gray, lines, unit)] if include_frames else []
     for item in distinct_lines + frames:
         left, top, right, bottom = item["box"]
         low, high = sorted([int(offsets[left]), int(offsets[right - 1])])
         item["box"] = [left, max(0, top + low), right, min(height, bottom + high)]
+    if include_frames:
+        boxes = rectangular_frames(raw_gray, [item["box"] for item in frames], image.size, region)
+        frames = [{"kind": "frame", "box": box} for box in boxes]
     braces = [{"kind": "brackets", "box": box} for box in bracket_candidates(raw_gray, questions, region, image.size)]
     return sorted(distinct_lines + frames + braces, key=lambda row: (row["box"][3] // 5, row["box"][0]))
 

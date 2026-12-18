@@ -10,10 +10,12 @@
 
 ## 草稿写法与证据引用
 
-按本文件的结果结构将草稿写到本轮 `work/draft.json`。按实际需要一次写完或分段整理，保持文件是完整 JSON。
+按本文件的结果结构将草稿写到本轮 `work/draft.json`。一次写完或分段整理，整份文件是一个完整的 JSON 对象。每个 `question` 和每个 `answer` 另起一行，特别长的记录可在字段之间再换行。只去掉字符串外多余的空格和缩进，保留字符串内的空白，文本换行用 `\n` 转义。完整写出所有应填字段，包括按约定填 `""`、`[]` 或 `null` 的字段。
+
+以下两项按输入独立判断，均满足时同时填写。
 
 - 仅在[答题卡模式](question-card.md)下，每个 `answer` 必填 `answer_position_type`、`option_codes` 和 `answer_location_desc`，正式结果包含这三个字段。[作答位置描述](question-card.md#作答位置描述)是独立描述卡面位置的非空字符串，与 `answer_stem` 分开填写。
-- 仅在有[答案卷](answer-images.md)时，每个非作文 `answer` 必填 `answer_source`，该字段仅用于草稿核查。两个条件独立判断，均满足时同时填写。
+- 仅在有[答案卷](answer-images.md)时，每个非作文 `answer` 必填 `answer_source`，该字段仅用于草稿核查。`answer_source.raw_answer` 和 `standard_answer` 即使相同也分别完整填写。
 
 增删题目、作答项或材料时，直接编辑草稿。已有作答项的字段用 `patch_draft` 修订。已确认题目归错原图时，用 `move_draft_questions` 移动。调用方式见[工具手册](./tools.md)。
 
@@ -106,53 +108,16 @@
 | 结合材料谈谈你的理解。（多条书写线） | 结合材料谈谈你的理解。 |
 | 以「我的家乡」为话题写一篇文章。（另纸作答） | 以「我的家乡」为话题写一篇文章。（另纸作答） |
 
-普通模式、无答案卷时的结构示例
+普通模式、无答案卷时的紧凑草稿示例
 
 ```json
-{
-  "subject": "语文",
-  "question_groups": [],
-  "materials": [{
-    "id": "M1",
-    "parts": [{"input_image_index": 1, "bbox": [100, 60, 620, 142]}],
-    "content": "这里记录卷面上的材料原文。"
-  }],
-  "input_images": [
-  {
-    "input_image_index": 1,
-    "questions": [{
-      "id": 1,
-      "question_code": "1",
-      "question_stem": "结合材料简要分析。",
-      "score": null,
-      "input_image_index": 1,
-      "question_parts": [{"input_image_index": 1, "bbox": [100, 160, 620, 205]}],
-      "figure_parts": [],
-      "answers": [{
-        "index": 1,
-        "answer_code": "",
-        "answer_stem": "结合材料简要分析。",
-        "input_image_index": 1,
-        "type": "问答题",
-        "score": null,
-        "standard_answer": "",
-        "correct_rule": "",
-        "fallibility_error_analysis": "",
-        "solve_thought": "",
-        "knowledge_points": [],
-        "choice_options": [],
-        "score_points": [],
-        "material_ids": ["M1"],
-        "answer_parts": [
-          {"input_image_index": 1, "bbox": [100, 261, 620, 282]},
-          {"input_image_index": 2, "bbox": [103, 50, 620, 71]}
-        ]
-      }]
-    }]
-  },
-  {"input_image_index": 2, "questions": []}
-  ]
-}
+{"subject":"语文","question_groups":[],"materials":[{"id":"M1","parts":[{"input_image_index":1,"bbox":[100,60,620,142]}],"content":"这里记录卷面上的材料原文。"}],"input_images":[
+{"input_image_index":1,"questions":[
+{"id":1,"question_code":"1","question_stem":"结合材料简要分析。","score":null,"input_image_index":1,"question_parts":[{"input_image_index":1,"bbox":[100,160,620,205]}],"figure_parts":[],"answers":[
+{"index":1,"answer_code":"","answer_stem":"结合材料简要分析。","input_image_index":1,"type":"问答题","score":null,"standard_answer":"","correct_rule":"","fallibility_error_analysis":"","solve_thought":"","knowledge_points":[],"choice_options":[],"score_points":[],"material_ids":["M1"],"answer_parts":[{"input_image_index":1,"bbox":[100,261,620,282]},{"input_image_index":2,"bbox":[103,50,620,71]}]}
+]}]},
+{"input_image_index":2,"questions":[]}
+]}
 ```
 
 每个实框使用自己所在原图的像素 `[x1,y1,x2,y2]`。题图用题目级 `figure_parts` 记录，`input_image_index` 取图形实际所在的原图索引。无题图填 `[]`。同一主问题的共用图形只记一次。答题卡上缺少的题干、题图、材料分别将 `question_parts`、`figure_parts`、材料 `parts` 填 `[]`，即使相应框开关已打开也不补试卷框。

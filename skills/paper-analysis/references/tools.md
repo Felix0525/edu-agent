@@ -19,7 +19,7 @@
 |---|---|
 | 看原图或裁片，可按需放大 | `read_image` |
 | 查阅语义试卷或答案卷，可按需放大 | `read_reference_image` |
-| 测量横线、括号和单元格，按需看叠图 | `detect_image` |
+| 测量横线、括号、矩形框和单元格，按需看叠图 | `detect_image` |
 | 对照草稿作答框与实际卷面 | `mark_and_compare_image` |
 
 ### 草稿处理与交付
@@ -139,17 +139,23 @@ input/
 | `ruled_line` | 较长的书写横线，含扫描断段 | 同行近邻片段合并后的线条框，宽度至少为裁片的约 35%。 |
 | `row_line` | 同一行有多个横线片段，需要看它们如何分组 | 按行归并的线条框，并给出行序、分段序和片段数。 |
 | `printed_brackets` | 原卷印刷的作答括号 | 左右括号配对得到的区域候选，按原图核对归属。 |
+| `frame` | 试卷、教辅或答题卡上的各尺寸矩形框，包括大作答区 | 矩形区域候选，按原图核对四边和用途。 |
 | `cell` | 有完整印刷边框的表格格子 | 单元格内部区域及其行列序号。 |
 
-其余可用类别包括 `brackets`（括号候选）、`frame`（封闭框）、`ink_row`（印刷字行）、`horizontal_ink`（水平墨迹）、`vertical_ink`（垂直墨迹）、`curved_ink`（弯曲线墨迹）及 `tilted_line`（倾斜线）。测量候选返回在 `measurements[].candidates`，其中 `bbox` 是原图坐标。`bbox_role` 标明框是墨迹或区域候选，`suggested_answer_bbox` 存在时可用于辅助判断实际书写区。
+其余可用类别包括 `brackets`（括号候选）、`ink_row`（印刷字行）、`horizontal_ink`（水平墨迹）、`vertical_ink`（垂直墨迹）、`curved_ink`（弯曲线墨迹）及 `tilted_line`（倾斜线）。测量候选返回在 `measurements[].candidates`，其中 `bbox` 是原图坐标。`bbox_role` 标明框是墨迹或区域候选，`suggested_answer_bbox` 存在时可用于辅助判断实际书写区。
 
 几种参数可能检出同一条线，按原图判断是否属于同一作答位。YOLO 返回的 `underline` 是候选类别，调用 `detect_image` 时使用其 Schema 中的测量类型。
 
-第一块区域沿用顶层类别，第二块单独测括号。
+**按需测量矩形。** 先按题意和印刷标记找实际作答处。边界清楚就直接定位。只需测量矩形时，传 `"kinds":["frame"]`，让 `region` 包住四边并留出余量。可把多个题区放进同一 `plan`。
+
+- 核对四边、内部分隔和题号归属，吻合就停止测量。按填写要求确定作答项数。一个词的连续字格可取整组外框，表格逐格作答用 `cell`。注意区分题图、提示框和实际书写区，如图内编号对应图外答题线时应定位到答题线。
+- `boundary_status` 为 `touches_crop` 时检查裁切，边界被截断就扩大范围核对。漏检时仍以原图为准，只有局部边线存疑才补测相应方向的 `horizontal_ink` 或 `vertical_ink`。
+
+下面的示例在第一块区域测量矩形，第二块区域单独测括号。
 
 ```json
 {
-  "kinds": ["line", "short_line"],
+  "kinds": ["frame"],
   "plan": [
     {"input_image_index": 1, "region": [100, 200, 900, 450]},
     {"input_image_index": 1, "region": [100, 500, 900, 750], "kinds": ["printed_brackets"]}

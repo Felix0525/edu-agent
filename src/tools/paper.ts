@@ -193,7 +193,8 @@ export async function preparePaper(python: string, run: string, skill: string, i
       "依据最终采用的答案和题意生成解析、易错点与适用的评阅规则，不编造依据。",
       cards.length || answers.length ? "可用 read_reference_image 查阅参考图或局部裁片。" : "",
       mineruPages.length || yoloPages.length ? "本轮附有辅助证据缓存，需要时可调用 collect_input_aux_evidence。" : "",
-      `交付参数为 ${JSON.stringify(policy)}。草稿保存到 work/draft.json，正式交付请调用 export_final_result。`,
+      `交付参数为 ${JSON.stringify(policy)}。草稿保存到 work/draft.json，使用单个紧凑 JSON 对象，`
+        + "每道题和每个作答项另起一行，保留全部应填字段及原文。正式交付请调用 export_final_result。",
       input.instruction ? `\n${input.instruction}` : "",
     ].filter(Boolean).join("\n");
     return {

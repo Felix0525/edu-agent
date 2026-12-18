@@ -33,7 +33,7 @@ type MockBody = {
   max_tokens: number;
 };
 
-function sendSse(reply: ServerResponse, result: string | ToolCall[]) {
+function sendSse(reply: ServerResponse, result: string | ToolCall[], reportedUsage: object = usage) {
   reply.setHeader("content-type", "text/event-stream");
   const isText = typeof result === "string";
   const delta = isText ? { role: "assistant", content: result } : {
@@ -47,7 +47,7 @@ function sendSse(reply: ServerResponse, result: string | ToolCall[]) {
   for (const chunk of [
     { ...base, choices: [{ index: 0, delta, finish_reason: null }] },
     { ...base, choices: [{ index: 0, delta: {}, finish_reason: isText ? "stop" : "tool_calls" }] },
-    { ...base, choices: [], usage },
+    { ...base, choices: [], usage: reportedUsage },
   ]) reply.write(`data: ${JSON.stringify(chunk)}\n\n`);
   reply.end("data: [DONE]\n\n");
 }
@@ -240,6 +240,55 @@ test("preloaded MinerU and YOLO caches are reused by page and invalid entries fa
   assert.equal(step, 2);
 });
 
+test("turns record effective frame measurements and provider tokens without logging image or prompt data", async (t) => {
+  const data = await readFile(join(paperSkill, "references/examples/picture-options-frame.jpg"), "base64");
+  const plan = [{ input_image_index: 1 }, { input_image_index: 1, region: [10, 30, 200, 212], kinds: ["line"] }];
+  let step = 0;
+  const { app, runRoot } = await fixture(t, { progressLog: false }, (body, reply) => {
+    if (++step === 1) {
+      return sendSse(reply, [["detect_image", { plan, kinds: ["frame"], images: "none" }]], {
+        ...usage, prompt_tokens_details: { cached_tokens: 12 }, completion_tokens_details: { reasoning_tokens: 4 },
+      });
+    }
+    const { measurements } = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+    assert.deepEqual(measurements[0].candidates.map((row: { kind: string }) => row.kind), ["frame", "frame", "frame"]);
+    assert(measurements[1].candidates.every((row: { kind: string }) => row.kind === "line"));
+    sendSse(reply, "private-model-output", { ...usage, completion_tokens_details: { reasoning_tokens: 0 } });
+  });
+  const input = { ...request.input, paper_images: [{ mime_type: "image/jpeg", data }] };
+  const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+  assert.equal(response.statusCode, 422, response.body);
+  assert.equal(response.json().error.code, "NO_DELIVERY");
+  assert(!("turns" in response.json()));
+  const file = join(runRoot, request.task_id, response.json().run_id, "trace/run.json");
+  const text = await readFile(file, "utf8");
+  for (const value of [data.slice(0, 64), "private-model-output", request.input.instruction, testKey, "marked_view"]) {
+    assert(!text.includes(value));
+  }
+  const trace = JSON.parse(text);
+  assert.equal(trace.turns.length, 2);
+  const [measurement, last] = trace.turns;
+  assert.deepEqual(measurement.usage, { input: 7, cacheRead: 12, cacheWrite: 0, output: 7, reasoning: 4, totalTokens: 26 });
+  assert.equal(last.usage.reasoning, 0);
+  assert.equal(trace.usage.totalTokens, 52);
+  for (const turn of trace.turns) {
+    assert.deepEqual(turn.http_statuses, [200]);
+    assert.equal(turn.usage_reported, true);
+    const times = [turn.started_ms, turn.request_ms, turn.first_output_ms, turn.model_end_ms, turn.ended_ms];
+    assert(times.every(Number.isInteger));
+    assert.deepEqual(times, times.toSorted((a, b) => a - b));
+    assert.equal(turn.duration_ms, turn.ended_ms - turn.started_ms);
+    assert.equal(turn.model_duration_ms, turn.model_end_ms - turn.request_ms);
+  }
+  assert.equal(measurement.tools.length, 1);
+  const [detect] = measurement.tools;
+  assert.equal(detect.tool, "detect_image");
+  assert.deepEqual(detect.args.plan, [{ ...plan[0], kinds: ["frame"] }, plan[1]]);
+  assert.deepEqual(detect.result.regions[0].candidate_counts, { frame: 3 });
+  assert(detect.started_ms >= measurement.model_end_ms && detect.ended_ms <= measurement.ended_ms);
+  assert.deepEqual(last.tools, []);
+});
+
 test("Pi loads the skill, sends images through the provider, and accepts a real Python export", async (t) => {
   const before = await skillVersion(paperSkill);
   let step = 0;
@@ -256,7 +305,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       }],
     }],
   };
-  const { app } = await fixture(t, {}, (body, reply) => {
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
     step += 1;
     assert.equal(body.max_tokens, 65536);
     const images = body.messages.flatMap((message) =>
@@ -270,6 +319,7 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       const prompt = JSON.stringify(body.messages.find(m => m.role === "user")?.content);
       assert.match(prompt, /手写.*只辅助定位/);
       assert.match(prompt, /没有答案卷.*自主求解/);
+      assert.match(prompt, /紧凑 JSON 对象.*每道题和每个作答项另起一行/);
       assert(!JSON.stringify(body.tools.find(t => t.function.name === "patch_draft")).includes("answer_location_desc"));
       assert(!body.tools.some(({ function: f }) => f.name === "read_reference_image"));
       assert(!body.tools.some(({ function: f }) => /^(bash|powershell|edit)$/.test(f.name)));
@@ -308,6 +358,17 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   assert.deepEqual(JSON.parse(await readFile(output.artifacts.json, "utf8")).question_groups, draft.question_groups);
   assert.equal(output.model_requests, 4);
   assert.equal(output.usage.totalTokens, 104);
+  assert(!("turns" in output));
+  const traceText = await readFile(join(runRoot, request.task_id, output.run_id, "trace/run.json"), "utf8");
+  assert(!traceText.includes("Synthetic fixture coverage") && !traceText.includes("1 + 1") && !traceText.includes(png));
+  const { turns } = JSON.parse(traceText);
+  assert.equal(turns.length, 4);
+  assert.equal(turns[0].usage.reasoning, null);
+  assert.equal(turns[0].tools.length, 2);
+  assert.equal(turns[0].tools[0].args.document, "SKILL.md");
+  assert.equal(turns[0].tools[1].result.image_count, 1);
+  assert.deepEqual(turns[1].tools[0].args, { is_draft: true, content_bytes: Buffer.byteLength(JSON.stringify(draft)) });
+  assert.equal(turns[2].tools[0].result.status, "ready");
   assert.match(await readFile(output.artifacts.html, "utf8"), /data:image\/jpeg;base64/);
   assert.equal(await skillVersion(paperSkill), before);
 });
@@ -644,6 +705,11 @@ test("provider failure releases the slot and records only safe error metadata", 
   assert.equal(failed.json().error.code, "MODEL_FAILED");
   const trace = await readFile(join(runRoot, request.task_id, failed.json().run_id, "trace/run.json"), "utf8");
   assert(!trace.includes(testKey));
+  const [turn] = JSON.parse(trace).turns;
+  assert.deepEqual(turn.http_statuses, [400]);
+  assert.equal(turn.usage_reported, false);
+  assert.equal(turn.usage, null);
+  assert.equal(turn.first_output_ms, null);
   assert(!failed.body.includes(testKey));
   assert.equal((await invoke()).statusCode, 422);
 });
@@ -725,7 +791,7 @@ test("progress logs appear before the run returns and exclude tool payloads", as
 test("run timeout aborts the open provider request and releases the slot", async (t) => {
   let requests = 0;
   const cancelled = Promise.withResolvers<void>();
-  const { app } = await fixture(t, { concurrency: 1, timeout: 2200 }, (_body, reply) => {
+  const { app, runRoot } = await fixture(t, { concurrency: 1, timeout: 2200 }, (_body, reply) => {
     if (++requests === 1) reply.once("close", () => cancelled.resolve());
     else sendSse(reply, "done");
   });
@@ -733,6 +799,11 @@ test("run timeout aborts the open provider request and releases the slot", async
   const timedOut = await invoke();
   assert.equal(timedOut.statusCode, 504, timedOut.body);
   assert.equal(timedOut.json().status, "timed_out");
+  const tracePath = join(runRoot, request.task_id, timedOut.json().run_id, "trace/run.json");
+  const { turns } = JSON.parse(await readFile(tracePath, "utf8"));
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].usage, null);
+  assert.equal(turns[0].first_output_ms, null);
   assert.equal(requests, 1);
   await cancelled.promise;
   assert.equal((await invoke()).statusCode, 422);

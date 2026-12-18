@@ -158,7 +158,7 @@ class ResetTools(PaperTools):
             "read_image":("读取整张原图或局部裁片。同一调用可选择多个区域，并按需放大。",
                             {"plan": image_plan(zoom=ZOOM),
                              "max_images": ATTACHMENTS["max_images"]}, ("plan",)),
-            "detect_image":("测量指定原图题区的横线、括号、单元格等。区域 kinds 优先，顶层 kinds 是批次默认值。",
+            "detect_image":("按需测量原图题区。矩形边界（含大框）用 frame，表格逐格用 cell，也可测横线、括号等。区域 kinds 优先，顶层 kinds 是批次默认值。",
                               {"plan": image_plan(kinds=kinds,
                                                   font_height={**INTEGER, "minimum": 4, "maximum": 500},
                                                   grid_step=INTEGER),

@@ -4,7 +4,9 @@ import { dirname, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
 import { projectRoot, type Config, type createModel } from "../config.js";
 import { paperSkill, preparePaper, type PaperInput } from "../tools/paper.js";
+import { paperArgs } from "../tools/paper-trace.js";
 import { RunError } from "./errors.js";
+import { TurnRecorder, type ToolRecord } from "./turn-trace.js";
 import { readErrorCode, skillVersion, within } from "./workspace.js";
 
 export const skills = {
@@ -47,6 +49,9 @@ export async function runAgent(
   const runId = randomUUID();
   const skill = skills[request.skill];
   const identity = { task_id: request.task_id, run_id: runId, skill: request.skill };
+  const started = performance.now();
+  const recorder = new TurnRecorder(() => Math.round(performance.now() - started));
+  const documents = new Set<string>();
   const trace = {
     ...identity, skill_version: "",
     model: {
@@ -55,7 +60,7 @@ export async function runAgent(
     },
     started_at: new Date().toISOString(), ended_at: "",
     model_requests: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
-    tools: [] as Array<{ tool: string; duration_ms?: number; is_error: boolean; error_code?: string }>,
+    tools: [] as ToolRecord[], turns: recorder.turns,
     status: "running", stage: "workspace", error: undefined as string | undefined,
   };
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
@@ -64,7 +69,6 @@ export async function runAgent(
   let workspace: string | undefined;
   let abortSession: Promise<void> | undefined;
   const stopSession = () => { if (session) abortSession ??= session.abort(); };
-  const started = performance.now();
   const progress = (fields: object, message: string) => {
     if (config.progressLog) log({ ...identity, ...fields }, message);
   };
@@ -91,7 +95,7 @@ export async function runAgent(
     workspace = dir;
     await mkdir(join(dir, "work"));
     const skillRoot = await realpath(skill.root);
-    trace.skill_version = await skillVersion(skillRoot);
+    trace.skill_version = await skillVersion(skillRoot, documents);
     log({ ...identity, model: trace.model, skill_version: trace.skill_version }, "agent run started");
 
     trace.stage = "prepare";
@@ -105,9 +109,12 @@ export async function runAgent(
       noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
       extensionFactories: [(pi) => {
         pi.on("before_provider_request", async () => {
+          recorder.request();
           trace.model_requests += 1;
           progress({ model_requests: trace.model_requests }, "agent model request started");
         });
+        pi.on("after_provider_response", event => recorder.response(event.status));
+        pi.on("provider_stream_event", event => recorder.chunk(event.data));
       }],
     });
     await loader.reload();
@@ -125,8 +132,12 @@ export async function runAgent(
       tools: toolNames, customTools: prepared.tools,
     }));
     unsubscribe = session.subscribe((event) => {
+      if (event.type === "auto_retry_start") recorder.retry(event.attempt);
+      if (event.type === "turn_start") recorder.start();
+      if (event.type === "turn_end") recorder.end();
       if (event.type === "tool_execution_start") {
         const tool = toolNames.includes(event.toolName) ? event.toolName : "unknown";
+        recorder.toolStart(event.toolCallId, tool, paperArgs(tool, event.args, dir, documents));
         progress({ tool }, "agent tool started");
       }
       if (event.type === "tool_execution_end") {
@@ -135,12 +146,15 @@ export async function runAgent(
           tool, duration_ms: event.durationMs, is_error: event.isError,
           ...(tool === "read" && event.isError ? { error_code: readErrorCode(event.result) } : {}),
         };
+        recorder.toolEnd(event.toolCallId, record, event.result);
         trace.tools.push(record);
         progress(record, "agent tool ended");
       }
       if (event.type === "message_end" && event.message.role === "assistant") {
-        const usage = event.message.usage;
-        for (const key of Object.keys(trace.usage) as Array<keyof typeof trace.usage>) trace.usage[key] += usage[key];
+        const usage = recorder.assistant(event.message);
+        if (usage) {
+          for (const key of Object.keys(trace.usage) as Array<keyof typeof trace.usage>) trace.usage[key] += usage[key];
+        }
         progress({
           model_requests: trace.model_requests,
           stop_reason: event.message.stopReason,

@@ -32,7 +32,7 @@ export function within(root: string, path: string) {
   return !(isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`));
 }
 
-export async function skillVersion(root: string) {
+export async function skillVersion(root: string, documents?: Set<string>) {
   const hash = createHash("sha256");
   async function visit(dir: string) {
     const entries = await readdir(dir, { withFileTypes: true });
@@ -40,6 +40,8 @@ export async function skillVersion(root: string) {
       const path = join(dir, entry.name);
       if (entry.isDirectory() && entry.name !== "__pycache__") await visit(path);
       if (entry.isFile() && !entry.name.endsWith(".pyc")) {
+        // Only names present in the installed Skill may be recorded for read calls.
+        if (entry.name === "SKILL.md" || within(join(root, "references"), path)) documents?.add(entry.name);
         hash.update(relative(root, path).split(sep).join("/")).update("\0");
         hash.update(createHash("sha256").update(await readFile(path)).digest());
       }

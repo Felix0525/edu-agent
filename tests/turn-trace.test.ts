@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { TurnRecorder } from "../src/agent/turn-trace.js";
+import { paperArgs, paperResult } from "../src/tools/paper-trace.js";
+
+const secret = "不可写入记录";
+const tokens = { input: 100, output: 20, cacheRead: 300, cacheWrite: 2, totalTokens: 422 };
+const usage = { ...tokens, reasoning: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+
+test("turn timing uses a single clock, matching parallel tools by ID and ignoring empty deltas", () => {
+  let now = 5;
+  const recorder = new TurnRecorder(() => now);
+  recorder.start();
+  now = 10;
+  recorder.request();
+  recorder.response(429);
+  recorder.response(200);
+  recorder.chunk({ choices: [{ delta: { content: "", role: "assistant" } }] });
+  now = 15;
+  recorder.chunk({ choices: [{ delta: { reasoning_content: secret } }] });
+  now = 35;
+  recorder.chunk({ choices: [{ usage: { prompt_tokens: 402, completion_tokens: 20, reasoning_tokens: 7 } }] });
+  recorder.assistant({ stopReason: "toolUse", usage: { ...usage, reasoning: 7 } });
+  recorder.toolStart(secret, "read", { limit: 1 });
+  recorder.toolStart("b", "read", { limit: 2 });
+  now = 40;
+  recorder.toolEnd("b", { tool: "read", is_error: true, error_code: "READ_FAILED" }, { content: [{ text: secret }] });
+  now = 45;
+  recorder.toolEnd(secret, { tool: "read", is_error: false, duration_ms: 9 }, {});
+  recorder.end();
+  const [turn] = recorder.turns;
+  assert.deepEqual(turn.http_statuses, [429, 200]);
+  assert.equal(turn.first_output_ms, 15);
+  assert.equal(turn.model_duration_ms, 25);
+  assert.equal(turn.duration_ms, 40);
+  assert.deepEqual(turn.usage, { ...tokens, reasoning: 7 });
+  assert.deepEqual(turn.tools.map(tool => [tool.args, tool.duration_ms, tool.ended_ms, tool.error_code]), [
+    [{ limit: 1 }, 9, 45, undefined], [{ limit: 2 }, undefined, 40, "READ_FAILED"],
+  ]);
+  assert(!JSON.stringify(turn).includes(secret));
+});
+
+test("failed and retried turns distinguish missing usage, missing reasoning and explicit zero", () => {
+  const recorder = new TurnRecorder(() => 0);
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ usage: {} });
+  recorder.assistant({ stopReason: "error", usage });
+  recorder.end();
+  recorder.retry(1);
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ choices: [{ delta: { tool_calls: [{ function: { name: "read" } }] } }],
+    usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } } });
+  recorder.assistant({ stopReason: "toolUse", usage });
+  recorder.end();
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ usage: { completion_tokens: 20 } });
+  recorder.assistant({ stopReason: "stop", usage });
+  recorder.end();
+  const [error, retry, last] = recorder.turns;
+  assert.equal(error.first_output_ms, null);
+  assert(!error.usage_reported);
+  assert.equal(error.usage, null);
+  assert.equal(retry.retry_attempt, 1);
+  assert.equal(retry.first_output_ms, 0);
+  assert.equal(retry.usage?.reasoning, 0);
+  assert.equal(last.retry_attempt, undefined);
+  assert.equal(last.usage?.reasoning, null);
+});
+
+test("paper summaries keep allowlisted structure and counts, even with malformed parameters", () => {
+  const args = (name: string, raw: unknown) => paperArgs(name, raw, process.cwd(), new Set(["tools.md"]));
+  const result = (name: string, value: unknown) => paperResult(name, { content: [
+    { type: "text", text: JSON.stringify(value) }, { type: "image", data: secret },
+  ] }, false);
+  const evidence = result("collect_input_aux_evidence", { input_images: [
+    { input_image_index: 3, ocr: { compact_lines: [secret, secret] }, yolo: { candidates: [secret] } },
+  ] });
+  assert.deepEqual(evidence.input_images, [{ input_image_index: 3, ocr_lines: 2, ocr_tables: 0, yolo_candidates: 1 }]);
+  assert.equal(evidence.image_count, 1);
+  const detected = result("detect_image", { measurements: [{ candidates: [{ kind: "frame" }, { kind: secret }] }] });
+  const detectArgs = args("detect_image", { kinds: ["frame", secret],
+    plan: [{ input_image_index: 2 }, { kinds: ["line"], region: [0, 0, 5, secret] }, null] });
+  assert.deepEqual(JSON.parse(JSON.stringify(detectArgs)).plan,
+    [{ input_image_index: 2, kinds: ["frame"] }, { kinds: ["line"] }, { kinds: ["frame"] }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(detected)).regions, [{ candidate_count: 2, candidate_counts: { frame: 1 } }]);
+  const patch = args("patch_draft", { updates: [
+    { question_id: 1, answer_index: 2, fields: { standard_answer: secret, [secret]: secret } },
+  ] });
+  assert.deepEqual(patch.updates, [{ question_id: 1, answer_index: 2, fields: ["standard_answer"] }]);
+  const validation = result("validate_draft", { status: "invalid", errors: [secret], error_count: 30 });
+  assert.equal(validation.error_count, 30);
+  const write = args("write", { path: "work/draft.json", content: secret });
+  assert.deepEqual(write, { is_draft: true, content_bytes: Buffer.byteLength(secret) });
+  const read = args("read", { path: secret + ".md", offset: secret });
+  const reference = args("read_reference_image", { role: secret, page: secret, zoom: secret });
+  assert(!JSON.stringify([evidence, patch, validation, write, read, reference]).includes(secret));
+});
+
+test("malformed provider counters never reach the trace or aggregate usage", () => {
+  const recorder = new TurnRecorder(() => 0);
+  recorder.start();
+  recorder.request();
+  recorder.chunk({ usage: { prompt_tokens: 120, completion_tokens: secret } });
+  const malformed = JSON.parse(JSON.stringify({ ...usage, output: secret }));
+  assert.equal(recorder.assistant({ stopReason: "error", usage: malformed }), undefined);
+  recorder.end();
+  assert.equal(recorder.turns[0].usage, null);
+  assert(!JSON.stringify(recorder.turns).includes(secret));
+});

@@ -133,7 +133,7 @@ src/
   agent/                会话执行、工作目录、结果与日志
   tools/                paper-analysis 适配与 Python MCP 桥
 skills/paper-analysis/  试卷分析规则、参考样例和 Python 工具
-tests/server.test.ts   本地 HTTP、Pi 和 Python 集成测试
+tests/                 HTTP、Pi、逐轮记录与 Python 几何测试
 data/runs/<task_id>/<run_id>/
   input/image/         按页序写入本轮定位图（试卷或答题卡）
   input/paper/         仅答题卡模式，保存供补全语义的试卷
@@ -143,10 +143,19 @@ data/runs/<task_id>/<run_id>/
   work/                草稿、证据及按图片角色分目录的方向校正副本
   work/answer_sources.json  导出时记录每个非作文作答项的来源、匹配状态及依据
   delivery/            正式导出的 result.json 与 report.html
-  trace/run.json       ID、Skill 内容哈希、模型参数、时间、工具耗时、请求数、用量和状态
+  trace/run.json       运行总计、模型参数、逐轮时间和用量、工具摘要、状态及 Skill 哈希
 ```
 
-日志记录元数据和错误码。模型负载、工具参数、工具返回、Python 原始 stderr 和认证信息留在日志之外。使用 `npm test` 执行集成测试，测试只调用本机 SSE 模型替身，使用真实的 Pi、Python 裁图和导出工具。
+日志记录元数据和错误码。模型负载、工具参数、工具返回、Python 原始 stderr 和认证信息留在日志之外。使用 `npm test` 执行集成测试，测试只调用本机 SSE 模型替身，使用真实的 Pi、Python 裁图和导出工具。安装 requirements.txt 后，用 `python -m unittest discover -s tests` 单独验证纸面几何测量。
+
+### 逐轮记录
+
+无论是否启用进度日志，任务结束时都会在 `trace/run.json` 保存 `turns`。HTTP 响应和原有 `usage`、`model_requests`、`tools` 汇总保持原口径。每项对应 Pi 的一轮助理回复和该轮调用的工具。上下文压缩等独立请求不计入助理轮次。
+
+- `started_ms`、`request_ms`、`first_output_ms`、`model_end_ms`、`ended_ms` 依次是本轮开始、发起请求、首次收到非空思考或正文或工具调用、模型回复结束、工具执行结束的时间点，均相对任务开始。未观察到的时间点为 `null`。同一请求的 HTTP 响应码按顺序保存在 `http_statuses`，Pi 自动重试的轮次带 `retry_attempt`。
+- `model_duration_ms` 从请求开始计到模型回复结束。`duration_ms` 包含本轮工具耗时。多个工具可能并行，不能把各工具时长相加当作整轮耗时。
+- 每轮 `usage.input` 已扣除 `cacheRead` 和 `cacheWrite`。`usage.output` 已包含 `reasoning`。思考用量未上报时为 `null`，明确为零时保留 `0`。没有可用用量时 `usage_reported=false` 且 `usage=null`。
+- `turns[].tools[]` 按调用关联起止时间和状态，`args` 与 `result` 只记录白名单摘要，如参考资料名、页码、裁片、检测类别和候选数量、写入字节数、校验问题数。缺少 SDK 执行耗时时省略工具的 `duration_ms`。记录不保存原始参数、返回正文、图片、思考内容或文件路径。
 
 任务结束后可从运行目录查看 `trace/run.json`。需要实时查看时，在 `.env` 设置 `RUN_PROGRESS_LOG=true`，用包含此功能的镜像重新创建容器，再运行 `docker logs --follow edu-agent`。日志按 `task_id` 和 `run_id` 标识每轮，记录模型请求和累计用量、工具开始与结束，以及每 30 秒一次的运行状态。默认只输出整轮开始、结束和异常。
 
@@ -161,6 +170,7 @@ data/runs/<task_id>/<run_id>/
 | `runtime/paper_reset_mcp.py`、`runtime/paper_mcp.py` | Python JSON-RPC stdio 服务可独立启动。除 9 个基础工具外，有参考图时提供 `read_reference_image` 查看语义试卷或答案卷。参考图裁片不登记为定位证据。 |
 | 服务执行与记录 | 服务直接调用 Python MCP，通过 Pi 事件记录本轮运行元数据。 |
 | `tools/` 和运行目录 | Python 用 Pillow、NumPy 读取 `input/image/`、统一 EXIF 方向并进行取证。服务保存原文件，对有 EXIF 旋转的图提供方向一致的模型输入。Agent 可以读 Skill 资料和本轮文件，写入范围限于本轮 `work/`。 |
+| `detect_image` | 有效类别含 `frame` 时，结合线对和 OpenCV 轮廓测量定位图上的矩形框。只需矩形时传 `"kinds":["frame"]`，逐格测量用 `cell`。普通试卷和答题卡使用同一算法，作答归属由模型依据原图判断。 |
 | MinerU / YOLO | HTTP 入参支持预置缓存，工具可通过 `PAPER_ANALYSIS_MINERU_URL` 和 `PAPER_ANALYSIS_YOLO_URL` 按需补采。 |
 | 独立解题、验收与渲染 | 主 Session 自主取证、解题和复核。Python 的 `reset_result.py` 与 `shared_answer_regions.py` 负责草稿校验和共享区域拆分。服务用 `export_final_result` 的 `ready` 回执、交付策略、摘要和实际文件判定本轮是否交付。 |
 
