@@ -831,9 +831,11 @@ def coordinate_grid(image, region, step):
 def detect(image, region, crop, kinds, *, font_height=None):
     """返回与当前裁片一一对应的 CV 几何候选。"""
     candidates = []
+    extra_frames = []
     if "line" in kinds or "frame" in kinds:
         candidates.extend(mark for mark in image_geometry.proposals(image, crop, [], region, fine=True,
-                                                                    include_frames="frame" in kinds)
+                                                                    include_frames="frame" in kinds,
+                                                                    extra_frames=extra_frames)
                           if mark["kind"] in kinds)
     if "brackets" in kinds or "printed_brackets" in kinds:
         gray = np.asarray(crop.convert("L"))
@@ -879,6 +881,8 @@ def detect(image, region, crop, kinds, *, font_height=None):
         if "vertical_ink" in kinds:
             candidates.extend({"box": [top, left, bottom, right], "kind": "vertical_ink"}
                               for left, top, right, bottom in image_geometry.horizontal_lines(gray.T, crop.height, fine=True))
+    # 混合测量也保留原有候选的顺序与编号，补检框最后编号。
+    candidates.extend({"box": box, "kind": "frame"} for box in extra_frames)
     out = []
     for row in candidates:
         x, y, r, b = row["box"]

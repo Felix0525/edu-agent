@@ -21,6 +21,16 @@ def page(*boxes, size=(1200, 900)):
     return image
 
 
+def broken_column(right=700, thickness=3, slope=0):
+    image = page((100, 100, right, 800))
+    draw = ImageDraw.Draw(image)
+    draw.line((100, 450, right, 450 + slope), fill="black", width=thickness)
+    # Repeated four-pixel gaps leave no long continuous stroke on the right.
+    for y in range(110, 790, 30):
+        draw.rectangle((right - 2, y, right, y + 3), fill="white")
+    return image
+
+
 def example(name):
     with Image.open(SKILL / "references" / "examples" / (name + ".jpg")) as source:
         return source.convert("RGB")
@@ -68,9 +78,56 @@ class FrameTests(unittest.TestCase):
         draw.rectangle((50, 50, 70, 850), fill="white")
         self.assertEqual(frames(image), [])
 
-    def test_non_frame_kinds_skip_both_detectors(self):
+    def test_repaired_neighbors_use_page_coordinates_without_a_combined_outline(self):
+        image = broken_column()
+        for view, expected in (
+            (image, [(100, 100, 700, 450), (100, 450, 700, 800)]),
+            (image.transpose(Image.Transpose.TRANSPOSE), [(100, 100, 450, 700), (450, 100, 800, 700)]),
+        ):
+            boxes = frames(view, [80, 80, 830, 830])
+            self.assertEqual(len(boxes), 2)
+            for box in expected:
+                self.assert_box(boxes, box)
+        self.assertEqual(frames(image, [80, 80, 680, 830]), [])  # Entire right edge cropped off.
+
+    def test_repair_distinguishes_a_damaged_divider_from_an_inset_writing_line(self):
+        image = broken_column()
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((393, 448, 406, 452), fill="white")
+        for view in (image, image.transpose(Image.Transpose.TRANSPOSE)):
+            self.assertFalse(any(x < 110 and y < 110 and r > 690 and b > 690 for x, y, r, b in frames(view)))
+        # Similar ink coverage, but neither end touches the column sides.
+        draw.rectangle((103, 448, 697, 452), fill="white")
+        draw.line((126, 450, 674, 450), fill="black", width=3)
+        self.assert_box(frames(image), (100, 100, 700, 800))
+
+    def test_one_pixel_divider_inside_a_wide_broken_frame(self):
+        for slope in (0, 5):
+            image = broken_column(right=1100, thickness=1, slope=slope)
+            ImageDraw.Draw(image).rectangle((393, 445, 406, 460), fill="white")
+            self.assertEqual(frames(image), [])
+
+    def test_real_card_frames_survive_internal_figures_and_grid_lines(self):
+        # Both crops have one physical outline, regardless of how the subquestions use it.
+        self.assert_box(frames(example("card-separate-areas")), (24, 7, 724, 1445))
+        self.assert_box(frames(example("card-shared-grids")), (18, 16, 706, 514))
+
+    def test_repair_appends_to_mixed_candidates_without_renumbering(self):
+        image = broken_column()
+        ImageDraw.Draw(image).rectangle((820, 600, 1110, 750), outline="black", width=3)
+        kinds = ["line", "frame", "horizontal_ink"]
+        with patch.object(image_geometry, "repaired_large_frames", return_value=[]):
+            original = detect(image, kinds=kinds)
+        self.assertEqual({v["kind"] for v in original}, set(kinds))
+        mixed = detect(image, kinds=kinds)
+        self.assertEqual(mixed[:len(original)], original)
+        self.assertEqual([v["kind"] for v in mixed[len(original):]], ["frame", "frame"])
+        self.assertEqual([v["id"] for v in mixed], [f"C{i + 1}" for i in range(len(mixed))])
+
+    def test_non_frame_kinds_skip_frame_detectors(self):
         image = page((50, 40, 1050, 790))
         with patch.object(image_geometry, "rectangular_frames", side_effect=AssertionError), \
+                patch.object(image_geometry, "repaired_large_frames", side_effect=AssertionError), \
                 patch.object(image_geometry, "closed_frames", side_effect=AssertionError):
             lines = detect(image, kinds=["line"])
             detect(image, kinds=["cell", "horizontal_ink"])

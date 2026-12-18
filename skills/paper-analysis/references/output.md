@@ -134,7 +134,7 @@
 
 - 各作答项有独立位置时分别定位。普通卷同一题中既有用题文定位的小问，又有在独立横线上作答的小问时，参见[共用题干与多个小问](examples/math-shared-stem.md)。
 - 同一题的连续独立填空内部边界模糊时，按[作答单位](slot-units.md#独立作答单位与共享物理区域)提交同序相同的 `answer_parts`。宿主统一处理校验、叠图和交付的区域拆分，正式 JSON 保存拆分后的框，作答项的 `input_image_index` 随首分块更新。已交由宿主拆分的组无需登记 `review.shared_areas`。
-- 多个作答项确实共用同一区域时，各自建项并在 `review.shared_areas` 登记共享依据。[答题卡上共用的大区](question-card.md#在卡上定位)填 `large_answer_area`，各项保留同一完整区域，不均分。
+- 多个作答项确实共用同一区域时，各自建项并在 `review.shared_areas` 登记共享依据。答题卡上[同一外框内的多个小问](question-card.md#同一外框内的多个小问)按实际作答位置和形式填写。
 
 ## 答案与评阅
 

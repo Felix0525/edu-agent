@@ -110,13 +110,24 @@ def _same_frame(a, b):
     return all(abs(u - v) <= tolerance for u, v in zip(a, b))
 
 
+def _frame_minimum(size):
+    return max(32, min(52, round(min(size) * .03)))
+
+
+def _page_border(box, size, region):
+    """只排除原页四周的纸边，紧贴局部裁片的真框仍可测量。"""
+    x, y, r, b = box
+    return (x + region[0] <= 4 and y + region[1] <= 4 and
+            r + region[0] >= size[0] - 4 and b + region[1] >= size[1] - 4)
+
+
 def rectangular_frames(gray, legacy, size, region):
     """补充跨尺度框。尺度取自原页；返回局部像素，统一由 detect 平移。"""
     try:
         import cv2
     except ImportError:
         return legacy  # 单独运行 Skill、未安装 OpenCV 时保留原有线对检测。
-    minimum = max(32, min(52, round(min(size) * .03)))
+    minimum = _frame_minimum(size)
     if min(gray.shape) < minimum:
         return legacy
     ink = (gray < 190).astype(np.uint8)
@@ -142,9 +153,7 @@ def rectangular_frames(gray, legacy, size, region):
     result = []
     for box in legacy + strong:
         x, y, r, b = box
-        # 只排除原页四周的纸边，紧贴局部裁片的真框仍可测量。
-        if (x + region[0] <= 4 and y + region[1] <= 4 and
-                r + region[0] >= size[0] - 4 and b + region[1] >= size[1] - 4):
+        if _page_border(box, size, region):
             continue
         if any(_same_frame(box, other) for other in result):
             continue
@@ -155,6 +164,59 @@ def rectangular_frames(gray, legacy, size, region):
                 continue
         result.append(box)
     return result
+
+
+def _has_frame_divider(cv2, ink, box, minimum):
+    """断裂的分隔线可能让两块区域连通。只在两端接边、两侧各能成框时拦截。"""
+    x, y, r, b = box
+    tile = ink[y:b, x:r]
+    for plane in (tile, tile.T):
+        height, width = plane.shape
+        # 沿线的法向容许轻微倾斜，不沿线补墨，避免把留有边距的书写线延长到框边。
+        radius = max(2, min(8, round(width * .005)))
+        bands = cv2.dilate(plane, np.ones((2 * radius + 1, 1), np.uint8))
+        span = max(8, round(width * .02))
+        rows = np.flatnonzero(bands[minimum:-minimum].mean(axis=1) >= .84) + minimum
+        for row in rows:
+            if min(bands[row, :span].mean(), bands[row, -span:].mean()) < .84:
+                continue
+            # 用原线实际占据的行收紧分界。直接拿搜索带的上下缘验框会错过细横线。
+            band = plane[row - radius:row + radius + 1, span:-span]
+            occupied = np.flatnonzero(band.mean(axis=1) >= .5 / len(band))
+            if not len(occupied):
+                continue
+            top, bottom = row - radius + occupied[[0, -1]]
+            if (_supported_edges(plane, [0, 0, width, bottom + 1]) and
+                    _supported_edges(plane, [0, top, width, height])):
+                return True
+    return False
+
+
+def repaired_large_frames(gray, size, region, existing):
+    """按原页尺度补检断续大框，只追加经原始墨迹验证的独立闭合区域。"""
+    minimum = _frame_minimum(size)
+    # 沿用密排小格的尺度分界，避免对小题图和字格做强闭运算。
+    if min(gray.shape) < 4 * minimum:
+        return []
+    try:
+        import cv2
+    except ImportError:
+        return []
+    ink = (gray < 190).astype(np.uint8)
+    gap = max(5, min(15, round(min(size) * .006) | 1))
+    closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((gap, gap), np.uint8),
+                              borderType=cv2.BORDER_REPLICATE)
+    added = []
+    # repaired 只取轮廓内部的孔洞，不取相邻矩形连通后形成的总外框。
+    for box, _ in _frame_contours(cv2, closed, ink, minimum, repaired=True):
+        x, y, r, b = box
+        if min(r - x, b - y) < 4 * minimum or _page_border(box, size, region):
+            continue
+        if any(_same_frame(box, other) for other in existing + added):
+            continue
+        if not _has_frame_divider(cv2, ink, box, minimum):
+            added.append(box)
+    return added
 
 
 def bracket_candidates(gray, questions, region, size):
@@ -196,7 +258,7 @@ def bracket_candidates(gray, questions, region, size):
     return [[max(0, left - 3), y - unit // 2, min(width, right + 5), y + unit // 2] for y in ys]
 
 
-def proposals(image, crop, questions, region, fine=False, *, include_frames=True):
+def proposals(image, crop, questions, region, fine=False, *, include_frames=True, extra_frames=None):
     """按可见印刷特征提供作答候选，编号与图像一一对应。"""
     gray = np.asarray(crop.convert("L"))
     height, width = gray.shape
@@ -216,6 +278,8 @@ def proposals(image, crop, questions, region, fine=False, *, include_frames=True
     if include_frames:
         boxes = rectangular_frames(raw_gray, [item["box"] for item in frames], image.size, region)
         frames = [{"kind": "frame", "box": box} for box in boxes]
+        if extra_frames is not None:
+            extra_frames.extend(repaired_large_frames(raw_gray, image.size, region, boxes))
     braces = [{"kind": "brackets", "box": box} for box in bracket_candidates(raw_gray, questions, region, image.size)]
     return sorted(distinct_lines + frames + braces, key=lambda row: (row["box"][3] // 5, row["box"][0]))
 
