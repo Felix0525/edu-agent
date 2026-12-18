@@ -49,6 +49,15 @@ export function paperArgs(tool: string, raw: unknown, workspace: string, documen
         is_draft: resolve(workspace, path) === join(workspace, "work", "draft.json"),
         content_bytes: typeof args.content === "string" ? Buffer.byteLength(args.content) : undefined,
       };
+    case "edit": {
+      const edits = list(args.edits).map(fields);
+      const bytes = (key: string) => edits.reduce((sum, row) =>
+        sum + (typeof row[key] === "string" ? Buffer.byteLength(row[key]) : 0), 0);
+      return {
+        is_draft: resolve(workspace, path) === join(workspace, "work", "draft.json"),
+        edit_count: edits.length, old_text_bytes: bytes("oldText"), new_text_bytes: bytes("newText"),
+      };
+    }
     case "read_reference_image":
       return { role: allowed(args.role, ["paper", "answer"]), ...numbers(args, "page"), ...region(args) };
     case "collect_input_aux_evidence":
@@ -98,7 +107,7 @@ export function paperResult(tool: string, raw: unknown, failed: boolean): Fields
     image_count: content.filter(part => part.type === "image").length };
   // Only successful MCP calls return JSON. A successful tool can still report
   // an invalid draft. Never parse file contents or tool errors as MCP replies.
-  if (failed || ["read", "write", "unknown"].includes(tool) || typeof content[0]?.text !== "string") return result;
+  if (failed || ["read", "write", "edit", "unknown"].includes(tool) || typeof content[0]?.text !== "string") return result;
   let body: Fields;
   try {
     body = fields(JSON.parse(content[0].text));

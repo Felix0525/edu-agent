@@ -27,6 +27,7 @@
 | 要做的事 | 工具 |
 |---|---|
 | 首次写入或整体替换草稿 | `write` |
+| 修复导致草稿无法解析的 JSON 结构标点 | `edit`（宿主提供时） |
 | 批量修改草稿中的指定作答字段 | `patch_draft` |
 | 批量移动草稿题目到对应原图 | `move_draft_questions` |
 | 校验草稿结构，按需生成叠图 | `validate_draft` |
@@ -159,6 +160,18 @@
 
 按[输出约定](./output.md#草稿写法与证据引用)将完整 JSON 对象写入 `work/draft.json`。每次 `write` 都会覆盖原文件。改主问题题干、材料正文或增删作答项时，写回包含全部未改内容的完整草稿。仅修改已有作答项的指定字段时用 `patch_draft`，只调整题目归页时用 `move_draft_questions`。
 
+#### `edit`
+
+仅在 `work/draft.json` 无法解析时使用。根据报错行列用 `read` 查看附近原文，核对前后嵌套关系。只增删或替换字符串外的 `{ } [ ] , :`，其他内容原样保留。
+
+把所有修复放进同一次调用的 `edits` 数组。每个 `oldText` 都要逐字匹配修改前草稿中的唯一位置，重叠的修改合并为一项。保留足够定位的上下文，`newText` 只改必要的标点。
+
+```json
+{"path":"work/draft.json","edits":[{"oldText":"\"id\":17,,\"question_code\"","newText":"\"id\":17,\"question_code\""}]}
+```
+
+整批修改后 JSON 能解析才写回。失败时原稿不变，补交时须包含全部修复。成功后运行 `validate_draft` 核对结构。宿主未提供此工具、无法可靠定位或需修改其他内容才能恢复解析时，用 `write` 写回完整草稿。
+
 #### `patch_draft`
 
 必填 `draft` 和非空数组 `updates`。每个更新对象必填：
@@ -215,7 +228,7 @@
 {"draft":"work/draft.json","plan":[{"mode":"compare","input_image_index":1,"region":[100,200,900,450]}],"images":"marked","max_images":1}
 ```
 
-草稿存在错误时，按返回的字段路径核对，返回 `details` 时读取完整错误清单。`patch_draft` 会校验整份草稿。若错误都在可改的作答字段内，在同一批更新中修正，否则按错误类型调整归页或重写完整草稿。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
+JSON 无法解析时先按 [`edit`](#edit) 的说明修复。返回 `invalid` 时按字段路径核对，有 `details` 时读取完整错误清单。`patch_draft` 会校验整份草稿。若错误都在可改的作答字段内，在同一批更新中修正，否则按错误类型调整归页或重写完整草稿。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
 
 #### `export_final_result`
 

@@ -200,6 +200,12 @@ test("paper summaries keep allowlisted structure and counts, even with malformed
   assert.equal(validation.error_count, 30);
   const write = args("write", { path: "work/draft.json", content: secret });
   assert.deepEqual(write, { is_draft: true, content_bytes: Buffer.byteLength(secret) });
+  const edit = args("edit", { path: secret, edits: [
+    { oldText: secret, newText: secret }, { oldText: "。，", newText: "。" }, null,
+  ] });
+  assert.deepEqual(edit, {
+    is_draft: false, edit_count: 3, old_text_bytes: Buffer.byteLength(secret) + 6, new_text_bytes: Buffer.byteLength(secret) + 3,
+  });
   const read = args("read", { path: secret + ".md", offset: secret });
   const reference = args("read_reference_image", { role: secret, page: secret, zoom: secret });
   assert(!JSON.stringify([evidence, patch, validation, write, read, reference]).includes(secret));

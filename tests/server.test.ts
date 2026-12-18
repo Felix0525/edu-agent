@@ -442,7 +442,10 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       assert(prompt.includes("每个公式两端各写一个 $，格式为 $...$"));
       assert(!JSON.stringify(body.tools.find(t => t.function.name === "patch_draft")).includes("answer_location_desc"));
       assert(!body.tools.some(({ function: f }) => f.name === "read_reference_image"));
-      assert(!body.tools.some(({ function: f }) => /^(bash|powershell|edit)$/.test(f.name)));
+      assert(!body.tools.some(({ function: f }) => /^(bash|powershell)$/.test(f.name)));
+      const editors = body.tools.filter(({ function: f }) => f.name === "edit");
+      assert.equal(editors.length, 1);
+      assert.deepEqual((editors[0].function.parameters as { required: string[] }).required, ["path", "edits"]);
       const reader = body.tools.find(({ function: f }) => f.name === "read_image");
       assert(reader);
       assert.deepEqual((reader.function.parameters as { required: string[] }).required, ["plan"]);
@@ -454,8 +457,11 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
       assert(body.messages.some(({ role, content }) => role === "tool" && String(content).includes("试卷分析")));
       assert(images.some(({ image_url }) => image_url?.url.startsWith("data:image/")
         && image_url.url !== `data:image/png;base64,${png}`));
-      sendSse(reply, [["write", { path: "work/draft.json", content: JSON.stringify(draft) }]]);
+      sendSse(reply, [["write", { path: "work/draft.json", content: JSON.stringify(draft) + "]}" }]]);
     } else if (step === 3) {
+      const newText = JSON.stringify(draft).slice(-25);
+      sendSse(reply, [["edit", { path: "work/draft.json", edits: [{ oldText: newText + "]}", newText }] }]]);
+    } else if (step === 4) {
       sendSse(reply, [["export_final_result", {
         draft: "work/draft.json",
         review: { input_images: [{ input_image_index: 1, coverage_evidence: "Synthetic fixture coverage" }] },
@@ -476,19 +482,21 @@ test("Pi loads the skill, sends images through the provider, and accepts a real 
   assert(!("essay_title" in output.result.input_images[0].questions[0]));
   assert.deepEqual(output.result.question_groups, draft.question_groups);
   assert.deepEqual(JSON.parse(await readFile(output.artifacts.json, "utf8")).question_groups, draft.question_groups);
-  assert.equal(output.model_requests, 4);
-  assert.equal(output.usage.totalTokens, 104);
+  assert.equal(output.model_requests, 5);
+  assert.equal(output.usage.totalTokens, 130);
   assert(!("turns" in output));
   const traceText = await readFile(join(runRoot, request.task_id, output.run_id, "trace/run.json"), "utf8");
   assert(!traceText.includes("Synthetic fixture coverage") && !traceText.includes("1 + 1") && !traceText.includes(png));
   const { turns } = JSON.parse(traceText);
-  assert.equal(turns.length, 4);
+  assert.equal(turns.length, 5);
   assert.equal(turns[0].usage.reasoning, null);
   assert.equal(turns[0].tools.length, 2);
   assert.equal(turns[0].tools[0].args.document, "SKILL.md");
   assert.equal(turns[0].tools[1].result.image_count, 1);
-  assert.deepEqual(turns[1].tools[0].args, { is_draft: true, content_bytes: Buffer.byteLength(JSON.stringify(draft)) });
-  assert.equal(turns[2].tools[0].result.status, "ready");
+  assert.deepEqual(turns[1].tools[0].args, { is_draft: true, content_bytes: Buffer.byteLength(JSON.stringify(draft)) + 2 });
+  assert.equal(turns[2].tools[0].tool, "edit");
+  assert.deepEqual(turns[2].tools[0].args, { is_draft: true, edit_count: 1, old_text_bytes: 27, new_text_bytes: 25 });
+  assert.equal(turns[3].tools[0].result.status, "ready");
   assert.match(await readFile(output.artifacts.html, "utf8"), /data:image\/jpeg;base64/);
   assert.equal(await skillVersion(paperSkill), before);
 });
@@ -1063,12 +1071,14 @@ test("agent file tools reject access outside the assigned directories", async (t
         ["read", { path: outsideFile }],
         ["write", { path: outsideFile, content: "overwritten" }],
         ["write", { path: "work/answer_sources.json", content: "overwritten" }],
+        ["edit", { path: outsideFile, edits: [{ oldText: "protected", newText: "changed" }] }],
       ]);
     } else {
       const results = body.messages.filter(({ role }) => role === "tool").map(({ content }) => String(content));
       assert(results.some((value) => value.includes("Path is outside allowed directories")));
       assert(results.some((value) => value.includes("Writes must stay inside work/")));
       assert(results.some((value) => value.includes("reserved for export_final_result")));
+      assert(results.some((value) => value.includes("edit 仅允许修复本轮 work/draft.json")));
       sendSse(reply, "done");
     }
   });

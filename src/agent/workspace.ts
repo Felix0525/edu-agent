@@ -5,6 +5,7 @@ import { basename, dirname, extname, isAbsolute, relative, sep, join } from "nod
 import {
   createReadToolDefinition, createWriteToolDefinition, detectSupportedImageMimeTypeFromFile, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { draftEditTool } from "./draft-edit.js";
 
 const readErrors = {
   READ_PATH_DENIED: "Path is outside allowed directories",
@@ -127,6 +128,7 @@ export function fileTools(run: string, skill: string): ToolDefinition[] {
         }
       },
     },
+    draftEditTool(run),
     createWriteToolDefinition(run, {
       operations: {
         mkdir: async (dir) => {
