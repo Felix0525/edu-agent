@@ -283,10 +283,65 @@ test("turns record effective frame measurements and provider tokens without logg
   assert.equal(measurement.tools.length, 1);
   const [detect] = measurement.tools;
   assert.equal(detect.tool, "detect_image");
+  assert.equal(detect.images, undefined);
+  assert.equal(trace.startup.images.before[0].mime, "image/jpeg");
+  assert(trace.startup.images.before[0].size.every((side: number) => side > 0));
   assert.deepEqual(detect.args.plan, [{ ...plan[0], kinds: ["frame"] }, plan[1]]);
   assert.deepEqual(detect.result.regions[0].candidate_counts, { frame: 3 });
   assert(detect.started_ms >= measurement.model_end_ms && detect.ended_ms <= measurement.ended_ms);
   assert.deepEqual(last.tools, []);
+});
+
+test("image trace separates startup, Python, Pi and repeated provider attachments", async (t) => {
+  const sent: number[][] = [];
+  const { app, runRoot } = await fixture(t, {}, (body, reply) => {
+    const urls = body.messages.flatMap(m => Array.isArray(m.content)
+      ? m.content.flatMap(part => part.image_url ? [part.image_url.url] : []) : []);
+    sent.push(urls.map(url => url.split(",")[1].length));
+    assert(!JSON.stringify(body.messages).includes("reference_ms"));
+    assert(!JSON.stringify(body.messages).includes('"_meta"'));
+    if (sent.length === 1) return sendSse(reply, [
+      ["read_reference_image", { role: "answer", page: 1, zoom: 2 }],
+      ["read_reference_image", { role: "answer", page: 1, region: [0, 0, 20, 30] }],
+      ["read_image", { plan: [{ input_image_index: 1, zoom: 2 }] }],
+    ]);
+    const notes = JSON.stringify(body.messages).match(/\[Image: original 80x3508, displayed at 46x2000[^\]]+\]/g);
+    assert.equal(notes?.length, 2);
+    assert.equal(notes?.[0], notes?.[1]);
+    sendSse(reply, "done");
+  });
+  const pages = [{ mime_type: "image/png", data: tall }];
+  const input = { paper_images: pages, answer_images: pages };
+  const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+  assert.equal(response.statusCode, 422, response.body);
+  const file = join(runRoot, request.task_id, response.json().run_id, "trace/run.json");
+  const text = await readFile(file, "utf8");
+  assert(!text.includes(tall) && !text.includes(png) && !text.includes("base64,"));
+  const { startup, turns } = JSON.parse(text);
+  assert.deepEqual(startup.images.before, startup.images.after);
+  assert.deepEqual(startup.images.before[1], { mime: "image/png", size: [40, 1754], base64_bytes: tall.length });
+  assert(startup.images.started_ms + startup.images.duration_ms <= turns[0].started_ms);
+  assert(startup.workspace_ms + startup.prepare_ms + startup.session_ms <= startup.images.started_ms);
+  assert.deepEqual(sent.map(a => a.length), [2, 5]);
+  for (const [i, sizes] of sent.entries()) {
+    assert.deepEqual(turns[i].request_images, { count: sizes.length, base64_bytes: sizes.reduce((a, b) => a + b) });
+  }
+  const [big, small, original] = turns[0].tools;
+  assert.deepEqual(big.result.image_size, [80, 3508]);
+  assert.deepEqual(big.images.before, big.images.after);
+  assert.deepEqual(big.images.after[0].size, [46, 2000]);
+  assert.deepEqual(original.images.before[0].size, [80, 3508]);
+  assert.deepEqual(original.images.after[0].size, [46, 2000]);
+  assert.equal(original.images.reference_ms, undefined);
+  assert.equal(big.images.after[0].base64_bytes, sent[1][2]);
+  assert.deepEqual(small.images.before, small.images.after);
+  assert.deepEqual(small.images.before[0].size, [20, 30]);
+  for (const tool of [big, small]) {
+    assert(tool.images.started_ms >= tool.started_ms);
+    assert.equal(tool.images.started_ms + tool.images.duration_ms, tool.ended_ms);
+    const { crop, resize, encode } = tool.images.reference_ms;
+    assert(crop >= 0 && resize >= 0 && encode >= 0);
+  }
 });
 
 test("Pi loads the skill, sends images through the provider, and accepts a real Python export", async (t) => {

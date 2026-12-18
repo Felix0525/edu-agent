@@ -124,6 +124,8 @@ payload["input"]["yolo"] = {
 - YOLO 每页支持 `"0"`（括号）和 `"5"`（短横线）。仅 `question_card_images` 非空时可增加 `"6"`（整组填涂选项，对应 `answer_sheet_option`）。例如 `input.yolo["1"]["6"]` 的 `key.category` 为数字 `6`，框坐标对应第一张答题卡。每项使用原缓存的 `key` 和 `boxes`，其中 `key` 包含 `schema: 1`、`image_sha256`、`size` 和数值型 `category`。
 - `image_sha256` 对应上传前的定位图字节，尺寸和坐标使用 EXIF 方向校正后的定位图坐标系。Python 工具优先使用通过校验的缓存，空行和空框也可以命中。缺失或无效的页或类别按已配置的辅助接口补采。
 
+宿主按 6 位定位图序保存预置文件。例如第 1 张定位图的缓存为 `input/mineru/000001.json` 和 `input/yolo/000001-0.json`、`000001-5.json`，答题卡模式还可有 `000001-6.json`。复用历史任务时，从 `work/mineru/` 取标准化页 JSON，跳过原始响应 `*.middle.json`，从 `work/yolo/` 取对应类别的缓存。
+
 图片和缓存均计入同一个 64 MiB 请求体上限。
 
 ## 目录
@@ -158,6 +160,24 @@ data/runs/<task_id>/<run_id>/
 - `model_duration_ms` 从请求开始计到模型回复结束。`duration_ms` 包含本轮工具耗时。多个工具可能并行，不能把各工具时长相加当作整轮耗时。
 - 每轮 `usage.input` 已扣除 `cacheRead` 和 `cacheWrite`。`usage.output` 已包含 `reasoning`。思考用量未上报时为 `null`，明确为零时保留 `0`。没有可用用量时 `usage_reported=false` 且 `usage=null`。
 - `turns[].tools[]` 按调用关联起止时间和状态，`args` 与 `result` 只记录白名单摘要，如参考资料名、页码、裁片、检测类别和候选数量、写入字节数、校验问题数。缺少 SDK 执行耗时时省略工具的 `duration_ms`。记录不保存原始参数、返回正文、图片、思考内容或文件路径。
+
+#### 图片处理记录
+
+| 字段 | 计时与统计范围 |
+|---|---|
+| `startup.workspace_ms`、`prepare_ms`、`session_ms` | 依次记录工作目录和 Skill 哈希、输入准备和 Python 工具启动、Pi 会话创建与绑定的耗时。 |
+| `startup.images` | 首轮附件从 Pi 的 `before_agent_start` 到 `agent_start` 的处理区间。 |
+| `turns[].tools[].images` | 带图工具从 `tool_result` 到 `tool_execution_end` 的处理区间，包括 Pi 的图片处理及事件调度。 |
+| `turns[].tools[].images.reference_ms` | 仅参考图。`crop` 包含解码、方向校正和裁切，`resize` 是裁片缩放，`encode` 包括图片编码、格式选择和 Base64 编码。三项均在工具自身的 `duration_ms` 内，单位为毫秒。 |
+| `turns[].request_images` | 方舟请求体中内嵌图片的 `count` 和 `base64_bytes`，包括再次携带的历史图片。只统计图片数据段，无法由此推算网络流量或模型 token。 |
+
+每批图片的 `started_ms` 相对任务开始，`duration_ms` 为整批处理时间。由 `before` 和 `after` 查看各附件的 MIME、像素尺寸 `size` 和 Base64 字节数。只读有限长度的图片头，无法确定尺寸时省略 `size`。处理前后数量不同时不要按下标配对。中断时未观察到的字段可能缺失。工具完整耗时取 `ended_ms - started_ms`，其中已包含图片处理区间。
+
+#### 参考图缩放
+
+仅 `read_reference_image` 使用这项优化。启用 Pi 1.8.0 默认图片处理时，若参考裁片按请求倍率计算的尺寸超过 2000 像素长边，Python 按 Pi 的先限宽再限高规则，从原裁片一次缩放到展示尺寸。比较 PNG 和 JPEG（质量 85、4:4:4、优化编码），选择字节更少的附件。小图沿用 PNG。初始附件、定位图、检测与叠图保持原处理流程。
+
+`result.image_size` 保留按请求倍率和像素预算计算的尺寸，`images.before` 是 Python 实际交给 Pi 的附件。提前缩图时由宿主补上 Pi 的坐标换算说明。若无法得到有效尺寸、附件超过工具限制或 Base64 长度达到 4.5 MiB，则沿用原工具和 Pi 的限制处理。自定义模型缩放参数或停用自动缩放时不提前缩图。升级 Pi 时需复核这些默认值和尺寸说明。
 
 任务结束后可从运行目录查看 `trace/run.json`。需要实时查看时，在 `.env` 设置 `RUN_PROGRESS_LOG=true`，用包含此功能的镜像重新创建容器，再运行 `docker logs --follow edu-agent`。日志按 `task_id` 和 `run_id` 标识每轮，记录模型请求和累计用量、工具开始与结束，以及每 30 秒一次的运行状态。默认只输出整轮开始、结束和异常。
 

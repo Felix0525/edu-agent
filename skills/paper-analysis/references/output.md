@@ -10,14 +10,14 @@
 
 ## 草稿写法与证据引用
 
-按本文件的结果结构将草稿写到本轮 `work/draft.json`。一次写完或分段整理，整份文件是一个完整的 JSON 对象。每个 `question` 和每个 `answer` 另起一行，特别长的记录可在字段之间再换行。只去掉字符串外多余的空格和缩进，保留字符串内的空白，文本换行用 `\n` 转义。完整写出所有应填字段，包括按约定填 `""`、`[]` 或 `null` 的字段。
+用 `write` 将完整的 JSON 对象一次写入本轮 `work/draft.json`。再次调用 `write` 会覆盖原稿。每个 `question` 和每个 `answer` 另起一行，特别长的记录可在字段之间再换行。只去掉字符串外多余的空格和缩进，保留字符串内的空白，文本换行用 `\n` 转义。完整写出所有应填字段，包括按约定填 `""`、`[]` 或 `null` 的字段。
 
 以下两项按输入独立判断，均满足时同时填写。
 
 - 仅在[答题卡模式](question-card.md)下，每个 `answer` 必填 `answer_position_type`、`option_codes` 和 `answer_location_desc`，正式结果包含这三个字段。[作答位置描述](question-card.md#作答位置描述)是独立描述卡面位置的非空字符串，与 `answer_stem` 分开填写。
 - 仅在有[答案卷](answer-images.md)时，每个非作文 `answer` 必填 `answer_source`，该字段仅用于草稿核查。`answer_source.raw_answer` 和 `standard_answer` 即使相同也分别完整填写。
 
-增删题目、作答项或材料时，直接编辑草稿。已有作答项的字段用 `patch_draft` 修订。已确认题目归错原图时，用 `move_draft_questions` 移动。调用方式见[工具手册](./tools.md)。
+修订已有作答项中允许修改的字段用 `patch_draft`，更正题目归页用 `move_draft_questions`。修改主问题题干、材料或增删题目、作答项时，用 `write` 写回完整草稿。可修改的字段及调用方式见[工具手册](./tools.md)。
 
 ### 坐标与证据引用
 
@@ -103,7 +103,7 @@
 | 看拼音，写词语。 chūn tiān　qiū tiān | 看拼音，写词语。chūn tiān；下一答案项使用 qiū tiān 对应题文 |
 | 将成语补充完整：（ ）山（ ）水 | 将成语补充完整：（【第1作答位】）山（ ）水；另一项为「将成语补充完整：（ ）山（【第2作答位】）水」 |
 | 母爱是____，为我____。 | 母爱是【第1作答位】，为我____。；另一项为「母爱是____，为我【第2作答位】。」 |
-| 答题卡「语法填空」栏只有第 31 题编号与横线，试卷也缺少对应题文 | 作答说明：在第31题横线上填写语法填空答案。 |
+| 答题卡「语法填空」栏只有第 31 题编号与横线，试卷也缺少对应题文。此时 `question_stem` 填「语法填空 第31题」，`question_parts` 填 `[]` | 作答说明：在第31题横线上填写语法填空答案。 |
 | （1）求证：AD⊥BC。 | （1）求证：AD⊥BC。 |
 | 结合材料谈谈你的理解。（多条书写线） | 结合材料谈谈你的理解。 |
 | 以「我的家乡」为话题写一篇文章。（另纸作答） | 以「我的家乡」为话题写一篇文章。（另纸作答） |
@@ -111,14 +111,12 @@
 普通模式、无答案卷时的紧凑草稿示例
 
 ```json
-{"subject":"语文","question_groups":[],"materials":[{"id":"M1","parts":[{"input_image_index":1,"bbox":[100,60,620,142]}],"content":"这里记录卷面上的材料原文。"}],"input_images":[
-{"input_image_index":1,"questions":[
-{"id":1,"question_code":"1","question_stem":"结合材料简要分析。","score":null,"input_image_index":1,"question_parts":[{"input_image_index":1,"bbox":[100,160,620,205]}],"figure_parts":[],"answers":[
-{"index":1,"answer_code":"","answer_stem":"结合材料简要分析。","input_image_index":1,"type":"问答题","score":null,"standard_answer":"","correct_rule":"","fallibility_error_analysis":"","solve_thought":"","knowledge_points":[],"choice_options":[],"score_points":[],"material_ids":["M1"],"answer_parts":[{"input_image_index":1,"bbox":[100,261,620,282]},{"input_image_index":2,"bbox":[103,50,620,71]}]}
-]}]},
-{"input_image_index":2,"questions":[]}
-]}
+{"subject":"语文","question_groups":[],"materials":[{"id":"M1","parts":[{"input_image_index":1,"bbox":[100,60,620,142]}],"content":"大雨中，小林把唯一的雨衣给了同学，自己淋着雨回家。"}],"input_images":[{"input_image_index":1,"questions":[
+{"id":1,"question_code":"1","question_stem":"结合材料说明小林是怎样的人。","score":null,"input_image_index":1,"question_parts":[{"input_image_index":1,"bbox":[100,160,620,205]}],"figure_parts":[],"answers":[
+{"index":1,"answer_code":"","answer_stem":"结合材料说明小林是怎样的人。","input_image_index":1,"type":"问答题","score":null,"standard_answer":"小林乐于助人，把唯一的雨衣让给同学，自己淋雨回家。","correct_rule":"能概括出关心他人、乐于助人等品质，并结合让雨衣的行为说明，接受等义表达。","fallibility_error_analysis":"只叙述让雨衣的行为，未概括人物品质。","solve_thought":"由让雨衣的行为概括人物品质。","knowledge_points":[],"choice_options":[],"score_points":[],"material_ids":["M1"],"answer_parts":[{"input_image_index":1,"bbox":[100,261,620,282]},{"input_image_index":2,"bbox":[103,50,620,71]}]}]}]},{"input_image_index":2,"questions":[]}]}
 ```
+
+## 作答框与题图
 
 每个实框使用自己所在原图的像素 `[x1,y1,x2,y2]`。题图用题目级 `figure_parts` 记录，`input_image_index` 取图形实际所在的原图索引。无题图填 `[]`。同一主问题的共用图形只记一次。答题卡上缺少的题干、题图、材料分别将 `question_parts`、`figure_parts`、材料 `parts` 填 `[]`，即使相应框开关已打开也不补试卷框。
 
@@ -132,7 +130,9 @@
 
 核对本次所有原图后确认没有专属作答区（如另纸作答）时，改用该子问 `answer_stem` 对应的原图文字区域定位。只框该小问的题文，可保留多行分块；不同小问分别定位，共用材料、整道大题或单独题号不充当子问位置。作答项 `input_image_index` 取首个分块。只有已确认专属作答区和对应题文都未在原图中提供时才填 `answer_parts: []`，索引取所属题目，并在 `review.no_answer_area` 记录实际依据。检测漏检或仍未找到卷面可见位置时继续核查。
 
-不同独立答案可辨认各自位置时分别定位，参见[共用题干与多个小问](examples/math-shared-stem.md)。同一题的连续独立填空内部边界模糊时，按[作答单位](slot-units.md)提交同序相同的 `answer_parts`。宿主统一处理校验、叠图和交付的区域拆分，正式 JSON 保存拆分后的框，作答项的 `input_image_index` 随首分块更新。已交由宿主拆分的组无需登记 `review.shared_areas`。确实共享同一区域时仍各自建项并登记共享依据，尤其是卡上共用的 `large_answer_area` 保留完整区域，不均分。
+- 各作答项有独立位置时分别定位。普通卷同一题中既有用题文定位的小问，又有在独立横线上作答的小问时，参见[共用题干与多个小问](examples/math-shared-stem.md)。
+- 同一题的连续独立填空内部边界模糊时，按[作答单位](slot-units.md#独立作答单位与共享物理区域)提交同序相同的 `answer_parts`。宿主统一处理校验、叠图和交付的区域拆分，正式 JSON 保存拆分后的框，作答项的 `input_image_index` 随首分块更新。已交由宿主拆分的组无需登记 `review.shared_areas`。
+- 多个作答项确实共用同一区域时，各自建项并在 `review.shared_areas` 登记共享依据。[答题卡上共用的大区](question-card.md#在卡上定位)填 `large_answer_area`，各项保留同一完整区域，不均分。
 
 ## 答案与评阅
 

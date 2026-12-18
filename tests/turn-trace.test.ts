@@ -1,11 +1,50 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TurnRecorder } from "../src/agent/turn-trace.js";
+import { imageEnd, imageStart, requestImages } from "../src/agent/image-trace.js";
 import { paperArgs, paperResult } from "../src/tools/paper-trace.js";
 
 const secret = "不可写入记录";
 const tokens = { input: 100, output: 20, cacheRead: 300, cacheWrite: 2, totalTokens: 422 };
 const usage = { ...tokens, reasoning: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+
+test("image timing handles overlapping calls, incomplete results and private metadata", () => {
+  let now = 0;
+  const recorder = new TurnRecorder(() => now);
+  const data = Buffer.from(secret).toString("base64");
+  const image = { type: "image", mimeType: secret, data };
+  const jpeg = { type: "image", mimeType: "image/jpeg", data: "/9j/4AAEAwT/wgAICABkAMgA" };
+  const pending = imageStart([image, jpeg], 1)!;
+  imageEnd(pending, [jpeg], 7);
+  assert.deepEqual(pending.before[1].size, [200, 100]);
+  assert.equal(pending.before[0].mime, "other");
+  assert.equal(pending.after?.length, 1);
+  assert.equal(pending.duration_ms, 6);
+  assert.equal(imageStart([{ type: "text", text: secret }], 0), undefined);
+  assert.equal(imageStart([{ ...jpeg, data: "/9j//w==" }], 0)?.before[0].size, undefined);
+  recorder.start();
+  for (const id of ["a", "b"]) recorder.toolStart(id, "read_reference_image", {});
+  now = 5;
+  recorder.toolResult("b", [image], { crop: 1, resize: 0, encode: 0.55, extra: secret });
+  now = 6;
+  recorder.toolResult("a", [jpeg], { crop: -1, resize: 2, encode: secret });
+  now = 11;
+  recorder.toolEnd("b", { tool: "read_reference_image", is_error: false }, { content: [jpeg] });
+  recorder.end();
+  const [a, b] = recorder.turns[0].tools;
+  assert.equal(a.images?.duration_ms, undefined);
+  assert.equal(a.images?.reference_ms, undefined);
+  assert.deepEqual(b.images?.reference_ms, { crop: 1, resize: 0, encode: 0.55 });
+  assert.equal(b.images?.duration_ms, 6);
+  assert.deepEqual(b.images?.after?.[0].size, [200, 100]);
+  const inline = { type: "image_url", image_url: { url: "data:image/png;base64," + data } };
+  assert.deepEqual(requestImages({ messages: [{ content: [inline, inline,
+    { type: "image_url", image_url: { url: "https://example.invalid/" + secret } }] }] }),
+  { count: 2, base64_bytes: data.length * 2 });
+  assert.equal(requestImages(null), undefined);
+  const trace = JSON.stringify([pending, recorder.turns]);
+  assert(!trace.includes(secret) && !trace.includes(data) && !trace.includes(jpeg.data));
+});
 
 test("turn timing uses a single clock, matching parallel tools by ID and ignoring empty deltas", () => {
   let now = 5;

@@ -6,6 +6,7 @@ import { projectRoot, type Config, type createModel } from "../config.js";
 import { paperSkill, preparePaper, type PaperInput } from "../tools/paper.js";
 import { paperArgs } from "../tools/paper-trace.js";
 import { RunError } from "./errors.js";
+import { imageEnd, imageStart, type ImageBatch } from "./image-trace.js";
 import { TurnRecorder, type ToolRecord } from "./turn-trace.js";
 import { readErrorCode, skillVersion, within } from "./workspace.js";
 
@@ -50,7 +51,10 @@ export async function runAgent(
   const skill = skills[request.skill];
   const identity = { task_id: request.task_id, run_id: runId, skill: request.skill };
   const started = performance.now();
-  const recorder = new TurnRecorder(() => Math.round(performance.now() - started));
+  const elapsed = () => Math.round(performance.now() - started);
+  const recorder = new TurnRecorder(elapsed);
+  const startup: { workspace_ms?: number; prepare_ms?: number; session_ms?: number; images?: ImageBatch } = {};
+  let agentStart: number | undefined;
   const documents = new Set<string>();
   const trace = {
     ...identity, skill_version: "",
@@ -60,7 +64,7 @@ export async function runAgent(
     },
     started_at: new Date().toISOString(), ended_at: "",
     model_requests: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
-    tools: [] as ToolRecord[], turns: recorder.turns,
+    tools: [] as ToolRecord[], turns: recorder.turns, startup,
     status: "running", stage: "workspace", error: undefined as string | undefined,
   };
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
@@ -99,17 +103,25 @@ export async function runAgent(
     log({ ...identity, model: trace.model, skill_version: trace.skill_version }, "agent run started");
 
     trace.stage = "prepare";
-    prepared = await skill.prepare(config.python, dir, skillRoot, request.input, signal);
-    trace.stage = "session";
+    startup.workspace_ms = elapsed();
     const settings = SettingsManager.inMemory();
+    const defaultResize = settings.getImageAutoResize() && !model.model.inputLimits?.images?.resize;
+    prepared = await skill.prepare(config.python, dir, skillRoot, request.input, signal, defaultResize);
+    const sessionStart = elapsed();
+    startup.prepare_ms = sessionStart - startup.workspace_ms;
+    trace.stage = "session";
     const agentDir = join(dir, "pi");
     const loader = new DefaultResourceLoader({
       cwd: dir, agentDir, settingsManager: settings,
       noSkills: true, additionalSkillPaths: [join(skillRoot, "SKILL.md")],
       noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
       extensionFactories: [(pi) => {
-        pi.on("before_provider_request", async () => {
-          recorder.request();
+        pi.on("before_agent_start", event => {
+          if (event.messageType === "user" && !startup.images) startup.images = imageStart(event.images, elapsed());
+        });
+        pi.on("tool_result", event => recorder.toolResult(event.toolCallId, event.content, event.details));
+        pi.on("before_provider_request", event => {
+          recorder.request(event.payload);
           trace.model_requests += 1;
           progress({ model_requests: trace.model_requests }, "agent model request started");
         });
@@ -132,6 +144,12 @@ export async function runAgent(
       tools: toolNames, customTools: prepared.tools,
     }));
     unsubscribe = session.subscribe((event) => {
+      // Pi normalizes the initial attachments before agent_start. The resulting
+      // user blocks arrive just after turn_start, so stop the clock separately.
+      if (event.type === "agent_start") agentStart ??= elapsed();
+      if (event.type === "message_start" && event.message.role === "user" && agentStart !== undefined) {
+        imageEnd(startup.images, event.message.content, agentStart);
+      }
       if (event.type === "auto_retry_start") recorder.retry(event.attempt);
       if (event.type === "turn_start") recorder.start();
       if (event.type === "turn_end") recorder.end();
@@ -166,6 +184,7 @@ export async function runAgent(
     signal.addEventListener("abort", stopSession, { once: true });
     signal.throwIfAborted();
     trace.stage = "prompt";
+    startup.session_ms = elapsed() - sessionStart;
     await session.prompt(prepared.prompt, { images: prepared.images, expandPromptTemplates: false });
     signal.throwIfAborted();
 

@@ -1,7 +1,7 @@
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { formatDimensionNote, type ResizedImage, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { projectRoot } from "../config.js";
 import { PythonMcp } from "./python-mcp.js";
 import { RunError } from "../agent/errors.js";
@@ -71,10 +71,19 @@ export const paperInputSchema = {
 } as const;
 
 type Descriptor = { name: string; description: string; inputSchema: ToolDefinition["parameters"] };
-type Reply = { content: Array<TextContent | ImageContent>; isError?: boolean };
+type Reply = {
+  content: Array<TextContent | ImageContent>;
+  isError?: boolean;
+  _meta?: {
+    reference_ms?: unknown;
+    preview?: Pick<ResizedImage, "originalWidth" | "originalHeight" | "width" | "height">;
+  };
+};
 type Delivery = { status: string; json: string; html: string; digest: string; delivery_policy: unknown };
 
-export async function preparePaper(python: string, run: string, skill: string, input: PaperInput, signal: AbortSignal) {
+export async function preparePaper(
+  python: string, run: string, skill: string, input: PaperInput, signal: AbortSignal, defaultResize: boolean,
+) {
   const cards = input.question_card_images ?? [];
   const answers = input.answer_images ?? [];
   const locating = cards.length ? cards : input.paper_images;
@@ -92,6 +101,10 @@ export async function preparePaper(python: string, run: string, skill: string, i
   const flags = ["--delivery-mode", policy.delivery_mode];
   if (!policy.question_boxes) flags.push("--no-question-boxes");
   if (!policy.material_boxes) flags.push("--no-material-boxes");
+  // Pi 1.8.0 defaults. Keep custom resize profiles and all localization images on Pi's own path.
+  if (defaultResize && (cards.length || answers.length)) {
+    flags.push("--reference-preview-limits", "2000", String(4.5 * 1024 * 1024));
+  }
 
   const groups = [
     { label: "试卷 paper_images", dir: cards.length ? "paper" : "image", pages: input.paper_images },
@@ -156,11 +169,19 @@ export async function preparePaper(python: string, run: string, skill: string, i
           if (reply.isError) {
             throw new Error(reply.content[0]?.type === "text" ? reply.content[0].text : "Python tool failed");
           }
+          // A pre-sized attachment bypasses Pi's dimension note. Preserve the same
+          // nominal crop coordinates and note as the original tool + Pi would emit.
+          const preview = reply._meta?.preview;
+          const image = reply.content[1];
+          if (descriptor.name === "read_reference_image" && preview && image?.type === "image") {
+            const note = formatDimensionNote({ ...image, ...preview, wasResized: true });
+            if (note) reply.content.push({ type: "text", text: note });
+          }
           if (descriptor.name === "export_final_result" && reply.content[0]?.type === "text") {
             const candidate = JSON.parse(reply.content[0].text) as Delivery;
             if (candidate.status === "ready") delivery = candidate;
           }
-          return { content: reply.content, details: undefined };
+          return { content: reply.content, details: reply._meta?.reference_ms };
         },
       })),
     ];

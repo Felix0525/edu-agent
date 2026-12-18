@@ -1,5 +1,6 @@
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { paperResult } from "../tools/paper-trace.js";
+import { imageEnd, imageStart, requestImages, type ImageBatch } from "./image-trace.js";
 
 export type ToolRecord = { tool: string; duration_ms?: number; is_error: boolean; error_code?: string };
 interface ToolTrace extends Partial<ToolRecord> {
@@ -8,11 +9,13 @@ interface ToolTrace extends Partial<ToolRecord> {
   ended_ms: number | null;
   args: object;
   result?: object;
+  images?: ImageBatch;
 }
 interface Turn {
   index: number;
   started_ms: number;
   request_ms: number | null;
+  request_images?: ReturnType<typeof requestImages>;
   first_output_ms: number | null;
   model_end_ms: number | null;
   ended_ms: number | null;
@@ -78,8 +81,10 @@ export class TurnRecorder {
     this.pending.clear();
   }
 
-  request() {
-    if (this.current) this.current.request_ms = this.elapsed();
+  request(payload?: unknown) {
+    if (!this.current) return;
+    this.current.request_ms = this.elapsed();
+    this.current.request_images = requestImages(payload);
   }
 
   response(status: number) {
@@ -130,11 +135,21 @@ export class TurnRecorder {
     this.pending.set(id, call);
   }
 
+  // The extension sees the tool's own output before Pi normalizes any attachments.
+  toolResult(id: string, content: unknown, details: unknown) {
+    const call = this.pending.get(id);
+    if (!call) return;
+    const batch = imageStart(content, this.elapsed(), call.tool === "read_reference_image" ? details : undefined);
+    if (batch) call.images = batch;
+  }
+
   toolEnd(id: string, record: ToolRecord, result: unknown) {
     const call = this.pending.get(id);
     if (!call) return;
     this.pending.delete(id);
-    Object.assign(call, record, { ended_ms: this.elapsed(), result: paperResult(record.tool, result, record.is_error) });
+    const ended_ms = this.elapsed();
+    imageEnd(call.images, (result as { content?: unknown } | null)?.content, ended_ms);
+    Object.assign(call, record, { ended_ms, result: paperResult(record.tool, result, record.is_error) });
   }
 
   end() {

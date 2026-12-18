@@ -26,6 +26,7 @@
 
 | 要做的事 | 工具 |
 |---|---|
+| 首次写入或整体替换草稿 | `write` |
 | 批量修改草稿中的指定作答字段 | `patch_draft` |
 | 批量移动草稿题目到对应原图 | `move_draft_questions` |
 | 校验草稿结构，按需生成叠图 | `validate_draft` |
@@ -37,7 +38,7 @@
 
 | 字段 | 类型与约定 |
 |---|---|
-| `plan` | 题区对象数组，一次 1–32 项。每项至少填 `input_image_index`，可选 `region`。各工具另有可选字段。 |
+| `plan` | 题区对象数组，一次 1–32 项。每项至少填 `input_image_index`，可选 `region`。按具体工具填写其余字段。 |
 | `plan[].input_image_index` | 必填整数。本次输入图从 1 开始编号，与卷面印刷页码无关。 |
 | `plan[].region` | 可选的四个整数 `[x1,y1,x2,y2]`，用对应原图的像素坐标。省略时取整张原图。 |
 | `images` | 可选附件类型。支持此字段的工具默认 `both`，也可传 `original`（原图或原始裁片）、`marked`（叠图）、`none`（不附图）。文本与坐标仍会返回。 |
@@ -51,21 +52,9 @@
 
 #### `collect_input_aux_evidence`
 
-唯一参数 `input_image_indices` 可省略。传入时是非空、无重复的本轮原图索引数组，按请求顺序返回。例如 `{"input_image_indices":[2]}`；传 `{}` 时采集全部。每张图返回 `original_image`、尺寸、OCR 和 YOLO 候选或服务状态；看原图用 `read_image`。已采集的图在本轮可以复用。辅助服务无结果时，根据原图继续核对。
+唯一参数 `input_image_indices` 可省略。传入时是非空、无重复的本轮原图索引数组，按请求顺序返回。例如 `{"input_image_indices":[2]}` 只采集第 2 张原图，传 `{}` 采集全部。每张图返回 `original_image`、尺寸、OCR 和 YOLO 候选或服务状态。辅助服务无结果时，用 `read_image` 核对原图。
 
-原图放在 `input/image/`。宿主可按下面的目录预置辅助证据。
-
-```text
-input/
-  image/000001.jpg
-  mineru/000001.json
-  yolo/000001-0.json
-  yolo/000001-5.json
-```
-
-- MinerU 使用 `work/mineru` 下标准化后的页 JSON，重命名为原图主文件名加 `.json`。需要 `image_sha256`、`image_size`、`lines` 和 `skipped_lines`，读入时按本轮图序设置 `input_image_index`。`*.middle.json` 为服务原始响应。
-- YOLO 使用 `work/yolo` 的检测缓存 JSON，按原图主文件名加 `-类别.json` 命名。`0` 为括号，`5` 为短横线。仅答题卡模式可选 `6`，例如 `yolo/000001-6.json`。其 `answer_sheet_option` 候选（如 `O1-1`）标出一题的整组填涂选项。使用缓存中的 `key` 和 `boxes`，其中 `key` 至少包含 `schema`（值为 `1`）、`image_sha256`、`size` 和 `category`。
-- 按需读取时校验原图 SHA-256 和方向校正后的尺寸。有效本地证据优先，空行或空框结果同样可以复用。缺失或无效的页或类别按接口配置补采，补采结果保存在 `work`。
+工具优先复用有效的辅助证据，空列表也可能是有效结果。YOLO 类别 `0` 为括号，`5` 为短横线。仅答题卡模式可有类别 `6`，其 `answer_sheet_option` 候选（如 `O1-1`）标出一题的整组填涂选项。按原图核对题号、边界和实际作答范围。
 
 #### `read_aux_evidence`
 
@@ -87,11 +76,11 @@ input/
 
 ### 图片
 
-以下三个图片工具都要求 `plan`。本节的题区对象可直接填写图序、区域和对应的可选参数。
+查参考图用 `read_reference_image`，必填 `role` 和 `page`，不传 `plan`。查定位图用 `read_image`、`detect_image` 或 `mark_and_compare_image`，均按通用参数填写 `plan`。
 
 #### `read_reference_image`
 
-有参考图时提供。一次查看一张，`role` 取 `paper`（仅答题卡模式的试卷）或 `answer`（仅有答案卷时）。`page` 在所选组内从 1 开始。省略 `region` 查看整页，也可用方向校正后的像素坐标裁切。可选 `zoom` 范围为 1–6。附件过大时缩小范围或降低倍率。
+有参考图时提供。一次查看一张，`role` 取 `paper`（答题卡模式的试卷）或 `answer`（已提供的答案卷）。`page` 在所选组内从 1 开始。可选的 `region`、`zoom` 也放在顶层。省略 `region` 查看整页，裁切时填方向校正后的像素坐标 `[x1,y1,x2,y2]`。`zoom` 范围为 1–6，默认 1。附件过大时缩小范围或降低倍率。
 
 ```json
 {"role":"answer","page":1,"region":[100,200,900,450],"zoom":2}
@@ -101,18 +90,7 @@ input/
 
 #### `read_image`
 
-| 顶层字段 | 必填 | 类型与含义 |
-|---|---|---|
-| `plan` | 是 | 题区对象数组，一次 1–32 项。每项按下表填写。 |
-| `max_images` | 否 | 0–8 的整数，默认 4，限制返回的原图或裁片附件数。 |
-
-| `plan[]` 字段 | 必填 | 类型与含义 |
-|---|---|---|
-| `input_image_index` | 是 | 本轮原图的序号，从 1 开始。 |
-| `region` | 否 | 四个整数 `[x1,y1,x2,y2]`，用该图的原图像素坐标。省略时看整图。 |
-| `zoom` | 否 | 1–6 的数值，默认 1。表示相对于原图裁片的放大倍率。若放大后超出像素预算，工具会降低倍率，实际倍率见返回的 `display_scale`。 |
-
-`region` 是原图范围。`image_size` 为返回图的 `[宽,高]`，`display_scale` 为显示图相对原图裁片的 `[横向倍率,纵向倍率]`。大裁片按体积和尺寸限制返回，以实际倍率为准。
+顶层可选 `max_images`。每个题区可加 `zoom`（1–6，默认 1）。若放大后超出像素预算，工具会降低倍率。返回的 `region` 是原图范围，`image_size` 是裁片输出的 `[宽,高]`，`display_scale` 是裁片相对原图区域的实际 `[横向倍率,纵向倍率]`。
 
 `read_image` 示例：
 
@@ -167,18 +145,7 @@ input/
 
 #### `mark_and_compare_image`
 
-| 顶层字段 | 必填 | 类型与含义 |
-|---|---|---|
-| `draft` | 是 | 本轮草稿 JSON 路径，例如 `work/draft.json`。 |
-| `plan` | 是 | 题区对象数组，一次 1–32 项。每项按下表填写。 |
-| `images` | 否 | 附件类型。默认 `both` 同时返回原图与叠图，也可用 `original` 只返回原图、`marked` 只返回叠图、`none` 省略图片附件。 |
-| `max_images` | 否 | 0–8 的整数，默认 4。一个题区的原图和叠图各占一张。 |
-
-| `plan[]` 字段 | 必填 | 类型与含义 |
-|---|---|---|
-| `input_image_index` | 是 | 本轮原图的序号，从 1 开始。 |
-| `region` | 否 | 四个整数 `[x1,y1,x2,y2]`，用该图的原图像素坐标。省略时对照整图。 |
-| `grid_step` | 否 | 原图像素为单位的网格间距。默认 0 表示不画网格，开启时须为不小于 20 的整数。 |
+顶层必填 `draft` 和 `plan`，可选 `images` 和 `max_images`。每个题区可加 `grid_step`。
 
 根据草稿和本轮框开关生成叠图。区域和框保持一致时可以复用叠图，`image_cache_hit` 表示本次是否复用。
 
@@ -188,9 +155,11 @@ input/
 
 ### 草稿处理与交付
 
-#### `patch_draft`
+#### `write`
 
-草稿结构和引用方式见[输出约定](./output.md)中的「草稿写法与证据引用」。
+按[输出约定](./output.md#草稿写法与证据引用)将完整 JSON 对象写入 `work/draft.json`。每次 `write` 都会覆盖原文件。改主问题题干、材料正文或增删作答项时，写回包含全部未改内容的完整草稿。仅修改已有作答项的指定字段时用 `patch_draft`，只调整题目归页时用 `move_draft_questions`。
+
+#### `patch_draft`
 
 必填 `draft` 和非空数组 `updates`。每个更新对象必填：
 
@@ -202,7 +171,7 @@ input/
 
 可改字段为 `answer_stem`、`type`、`standard_answer`、`correct_rule`、`fallibility_error_analysis`、`solve_thought`（字符串），`score`（数字或 `null`），以及 `answer_parts`、`choice_options`、`knowledge_points`、`score_points`、`material_ids`（数组）。字段内容沿用[输出约定](./output.md)。
 
-答题卡模式还可修改 `answer_position_type`、`option_codes` 和 `answer_location_desc`（非空字符串）。调整作答框时，同步核对位置描述。有答案卷时，非作文项可整体替换 [`answer_source`](answer-images.md)。重读原图确认转录有误时，在同一次更新里同步修正 `raw_answer` 和 `standard_answer`，复核相关评阅字段。
+答题卡模式还可修改 `answer_position_type`（位置类型）、`option_codes`（编号数组）和 `answer_location_desc`（非空字符串）。调整作答框时，同步核对位置描述。有答案卷时，非作文项可整体替换 [`answer_source`](answer-images.md)。重读答案卷确认转录有误时，在同一次更新里同步修正 `answer_source.raw_answer` 和 `standard_answer`，复核相关评阅字段。
 
 以下为无答案卷时同时修改题目 ID 42 的答案和题目 ID 57 的作答框的示例。
 
@@ -246,7 +215,7 @@ input/
 {"draft":"work/draft.json","plan":[{"mode":"compare","input_image_index":1,"region":[100,200,900,450]}],"images":"marked","max_images":1}
 ```
 
-草稿存在错误时先按返回的字段路径修正，再按需看叠图。返回 `details` 时读取完整错误清单，使用 `patch_draft` 时一次修正整份草稿的错误。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
+草稿存在错误时，按返回的字段路径核对，返回 `details` 时读取完整错误清单。`patch_draft` 会校验整份草稿。若错误都在可改的作答字段内，在同一批更新中修正，否则按错误类型调整归页或重写完整草稿。作答框高度不足时，对照原图重新定位完整作答区，避免只把框扩大到最低高度。校验、叠图及导出使用同一份共享填空拆分结果，拆分记录见 `shared_answer_regions_log`。
 
 #### `export_final_result`
 

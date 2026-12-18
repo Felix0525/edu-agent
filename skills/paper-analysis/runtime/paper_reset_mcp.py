@@ -9,6 +9,7 @@ from math import isfinite, sqrt
 import os
 from pathlib import Path
 import sys
+from time import perf_counter
 from uuid import uuid4
 
 from answer_sources import POSITION_TYPES, SOURCE_STATUSES, source_records
@@ -54,6 +55,41 @@ def view_size(region, zoom):
     width, height = region[2] - region[0], region[3] - region[1]
     effective = min(zoom, max(1, sqrt(16_000_000 / (width * height))))
     return [round(width * effective), round(height * effective)]
+
+
+def reference_display_size(size, max_side):
+    """对应 Pi 的先限宽、再限高。每步正数四舍五入，避免 Python 的偶数舍入。"""
+    width, height = size
+    if width > max_side:
+        height = int(height * max_side / width + 0.5)
+        width = max_side
+    if height > max_side:
+        width = int(width * max_side / height + 0.5)
+        height = max_side
+    return [width, height] if min(width, height) > 0 else size
+
+
+def encode_reference(crop, size, compare_formats):
+    """从原裁片直接生成附件。只对需要缩图的参考页比较两种同尺寸编码。"""
+    from PIL import Image
+
+    start = perf_counter()
+    if list(crop.size) != size:
+        crop = crop.resize(size, Image.Resampling.LANCZOS)
+    resize_time = perf_counter() - start
+    png = BytesIO()
+    crop.save(png, format="PNG")
+    if compare_formats:
+        jpeg = BytesIO()
+        try:
+            crop.save(jpeg, format="JPEG", quality=85, subsampling=0, optimize=True)
+        except OSError:
+            # 优化编码可能受本机 JPEG 编码器限制，仍可使用无损附件。
+            pass
+        else:
+            if jpeg.tell() < png.tell():
+                return jpeg, "image/jpeg", resize_time
+    return png, "image/png", resize_time
 
 
 def image_plan(**fields):
@@ -123,6 +159,8 @@ class OriginalEvidence:
 
 class ResetTools(PaperTools):
     """直接读写用户的正式草稿，无题目登记、解题队列或验收状态机。"""
+    reference_limits = None
+
     def __init__(self,skill,run,flags):
         super().__init__(skill,run,flags)
         sys.path.insert(0,str(skill.resolve()))
@@ -132,7 +170,10 @@ class ResetTools(PaperTools):
         from tools import paper
         parser=argparse.ArgumentParser(add_help=False)
         add_delivery_options(parser)
-        self.policy=DeliveryPolicy.from_args(parser.parse_args(flags))
+        parser.add_argument("--reference-preview-limits", nargs=2, type=int, metavar=("MAX_SIDE", "BASE64_BYTES"))
+        options = parser.parse_args(flags)
+        self.reference_limits = options.reference_preview_limits
+        self.policy = DeliveryPolicy.from_args(options)
         self.v4=OriginalEvidence(self.source,self.workspace)
         # 仅 input/image 进入取证、坐标校验和报告。其他两组按需解码，绝不登记定位候选。
         self.references = {}
@@ -259,6 +300,7 @@ class ResetTools(PaperTools):
         pages = self.references.get(role, [])
         if type(page) is not int or not 1 <= page <= len(pages):
             raise ValueError("参考图角色或页码超出本轮范围")
+        start = perf_counter()
         with Image.open(pages[page - 1]) as image:
             ImageOps.exif_transpose(image, in_place=True)
             region = args.get("region", [0, 0, *image.size])
@@ -268,15 +310,34 @@ class ResetTools(PaperTools):
             crop = image.crop(region)
         if crop.mode != "RGB":
             crop = crop.convert("RGB")
-        if list(crop.size) != size:
-            crop = crop.resize(size, Image.Resampling.LANCZOS)
-        data = BytesIO()
-        crop.save(data, format="PNG")
-        if data.tell() > int(os.environ.get("PAPER_MCP_IMAGE_BYTES", "6000000")):
+        cropped = perf_counter()
+        max_bytes = int(os.environ.get("PAPER_MCP_IMAGE_BYTES", "6000000"))
+        limits = self.reference_limits
+        target = reference_display_size(size, limits[0]) if limits else size
+        data, mime, resize_time = encode_reference(crop, target, target != size)
+        # Pi 对 Base64 使用严格小于上限的判断。无法保证一次处理完成时，
+        # 从原裁片恢复原流程，让宿主根据自身的字节预算处理并生成尺寸说明。
+        if target != size and (data.tell() > max_bytes or (data.tell() + 2) // 3 * 4 >= limits[1]):
+            target = size
+            data, mime, retry_resize = encode_reference(crop, size, False)
+            resize_time += retry_resize
+        if data.tell() > max_bytes:
             raise ValueError("参考图附件过大，请缩小 region 或降低 zoom")
-        return self.reply({"role": role, "page": page, "region": region, "image_size": size},
-                          [{"type": "image", "mimeType": "image/png",
-                            "data": base64.b64encode(data.getbuffer()).decode("ascii")}])
+        encoded = base64.b64encode(data.getbuffer()).decode("ascii")
+        done = perf_counter()
+        response = self.reply({"role": role, "page": page, "region": region, "image_size": size},
+                              [{"type": "image", "mimeType": mime, "data": encoded}])
+        # 计时只随 MCP 元数据传回宿主，不进入模型看到的文本和图片。
+        response["_meta"] = {"reference_ms": {
+            "crop": round((cropped - start) * 1000, 3),
+            "resize": round(resize_time * 1000, 3),
+            "encode": round((done - cropped - resize_time) * 1000, 3),
+        }}
+        if target != size:
+            response["_meta"]["preview"] = {
+                "originalWidth": size[0], "originalHeight": size[1], "width": target[0], "height": target[1],
+            }
+        return response
 
     def read_images(self, args):
         """裁切指定原图并可选放大，保留与原图坐标的换算关系。"""
