@@ -82,6 +82,8 @@ export function fileTools(run: string, skill: string): ToolDefinition[] {
   }
 
   async function checkRead(path: string) {
+    // Absolute Skill paths bypass skillLink, but Markdown fragments still refer to the same file.
+    if (within(skill, path)) path = path.replace(/\.md#[^/\\]*$/, ".md");
     const candidate = readable.some((root) => within(root, path)) ? path : await skillLink(path);
     if (!readable.some((root) => within(root, candidate))) throw new ReadError("READ_PATH_DENIED");
     const actual = await realpath(candidate);
@@ -108,6 +110,10 @@ export function fileTools(run: string, skill: string): ToolDefinition[] {
       ],
       async execute(...args: Parameters<typeof read.execute>) {
         try {
+          // Markdown links in grading/ and examples/ refer to documents in references/.
+          // Map only a single document name, never resolve a parent of the run directory.
+          const parentDoc = /^\.\.\/([a-zA-Z0-9_-]+\.md)(?:#[^/\\]*)?$/.exec(args[1].path);
+          if (parentDoc) args[1] = { ...args[1], path: "references/" + parentDoc[1] };
           return await read.execute(...args);
         } catch (error) {
           let code: ReadErrorCode = "READ_FAILED";

@@ -78,7 +78,10 @@ PATCH_FIELDS = {
     "fallibility_error_analysis": STRING,
     "solve_thought": STRING,
     "knowledge_points": array(STRING),
-    "score_points": array(review_record({"name": STRING, "correct_rule": STRING})),
+    "score_points": array(review_record({
+        "name": STRING, "correct_rule": STRING,
+        "score": {"type": ["number", "null"], "minimum": 0, "description": "答案卷明确标出的本步分值，未标明填 null"},
+    })),
     "material_ids": array(STRING),
 }
 

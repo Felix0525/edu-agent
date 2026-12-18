@@ -223,6 +223,9 @@ def normalize(raw,sizes,policy,registry,lines,*,card_mode=False,answer_page_coun
                     try:
                         paper.check_answer_details(a, ap, subject, allow_missing_choice_options=True,
                                                    matched_reference=matched)
+                        a["score_points"] = paper.score_points_with_defaults(a["score_points"])
+                        if not matched and any(point["score"] is not None for point in a["score_points"]):
+                            problem(f"{ap}.score_points", "未命中答案卷，得分点的 score 须填 null")
                     except (TypeError,ValueError) as exc:problem(ap,exc)
                 try:paper.check_score(a,f"{ap}.score")
                 except ValueError as exc:problem(f"{ap}.score",exc)

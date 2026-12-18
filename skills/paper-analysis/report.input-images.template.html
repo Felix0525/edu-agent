@@ -113,7 +113,10 @@ function showAnswer(parent, slot, questionIndex) {
   entry('参考答案',slot.standard_answer);
   entry('知识点',slot.knowledge_points?.join('、'));
   entry('评阅规则',slot.correct_rule);
-  entry('得分点',slot.score_points?.map(point=>`${point.name} · ${point.correct_rule}`).join('\n'));
+  entry('得分点',slot.score_points?.map(point=>{
+    const mark=point.score==null?'':`（${point.score} 分）`;
+    return `${point.name}${mark} · ${point.correct_rule}`;
+  }).join('\n'));
   entry('易错分析',slot.fallibility_error_analysis);
   entry('解题思路',slot.solve_thought);
   if(slot.material_ids?.length) {

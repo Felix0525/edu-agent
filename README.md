@@ -78,6 +78,8 @@ Invoke-RestMethod http://127.0.0.1:3000/api/v1/paper-analysis/run -Method Post `
 
 两种模式下，试卷和答题卡上的手写、填涂只辅助定位。需要采用教师手写答案时，将该图放入 `answer_images`，允许同一图片同时用于试卷和答案卷。答案卷明确命中时忠实取答，缺卷或明确缺答时按题意求解。复核后仍模糊或相互冲突的答案留空。作文题的标准答案留空。先确定答案再生成评阅字段，依据不足的说明留空。
 
+每个得分点包含 `name`、`correct_rule` 和 `score`。`score_points[].score` 仅记录答案卷明确给出的本步分值，未标明时为 `null`。主问题总分和作答项满分仍分别保存在 `questions[].score`、`answers[].score`。
+
 ### 响应
 
 成功返回 `task_id`、`run_id`、`skill`、`status`、正式 `result` JSON、`digest`、`delivery_policy`、`model_requests`、`usage` 和 `artifacts`。工件路径是服务进程所在机器的绝对路径。HTML 报告嵌入原图，由工作目录保留。调用方可直接使用响应中的结构化 JSON。

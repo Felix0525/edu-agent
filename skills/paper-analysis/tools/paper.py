@@ -175,10 +175,17 @@ def check_answer_details(answer, label, subject, *, strict=True, allow_missing_c
         raise ValueError(f"{label}的 score_points 应为数组，当前题型不能填写得分点")
     if strict and points and subject not in KNOWLEDGE_POINT_SUBJECTS:
         raise ValueError(f"{label}的 score_points 在学科「{subject}」应为空数组")
-    for point in points:
-        if (not isinstance(point, dict) or set(point) != {"name", "correct_rule"}
-                or not nonempty(point["name"]) or not nonempty(point["correct_rule"])):
-            raise ValueError(f"{label}的得分点应包含非空 name 和 correct_rule")
+    for index, point in enumerate(points):
+        path = f"{label}.score_points[{index}]"
+        if (not isinstance(point, dict) or point.keys() - {"name", "correct_rule", "score"}
+                or not nonempty(point.get("name")) or not nonempty(point.get("correct_rule"))):
+            raise ValueError(f"{path} 应包含非空 name 和 correct_rule，另可填写 score")
+        check_score(point, path)
+
+
+def score_points_with_defaults(points):
+    """旧草稿省略步骤分时交付 null，保留明确的零分，不改写原始记录。"""
+    return [{"score": None, **point} for point in points]
 
 
 def boxes_overlap(first, second):
@@ -381,7 +388,7 @@ def fill_output_defaults(questions):
         for answer in question["answers"]:
             answer.setdefault("score", None)
             answer.setdefault("choice_options", [])
-            answer.setdefault("score_points", [])
+            answer["score_points"] = score_points_with_defaults(answer.get("score_points", []))
             answer.setdefault("knowledge_points", [])
             answer.setdefault("material_ids", [])
             for field in SOLUTION_NOTE_FIELDS:

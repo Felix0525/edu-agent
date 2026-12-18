@@ -552,6 +552,57 @@ test("answer sheets preserve verified transcriptions and enforce per-slot fallba
   assert.deepEqual(log.answers[0].answer_image_indices, [1, 2]);
 });
 
+test("score points validate draft values, preserve step marks and default legacy marks to null", async (t) => {
+  const draft = "work/draft.json";
+  const legacy = { name: "列式", correct_rule: "列出正确方程" };
+  const invalid = [{ score: -1 }, { score: "2" }, { score: true }, { score: null, extra: 1 }];
+  const writeDraft = (fields: object[]): ToolCall => ["write", { path: draft, content: JSON.stringify({
+    subject: "数学", materials: [], input_images: [{ input_image_index: 1, questions: [{
+      id: 1, question_code: "1", question_stem: "解方程", input_image_index: 1, question_parts: [],
+      answers: fields.map((field, i) => ({
+        index: i + 1, input_image_index: 1, type: "解答题", answer_stem: "小问" + (i + 1),
+        standard_answer: "x=2", score_points: [{ ...legacy, ...field }],
+        answer_source: i === 0
+          ? { status: "not_found", answer_image_indices: [], raw_answer: "", evidence: "答案卷缺第一问" }
+          : { status: "matched", answer_image_indices: [1], raw_answer: "x=2", evidence: "列式 1.5 分，检验 0 分" },
+        answer_parts: [{ input_image_index: 1, bbox: [10 * i, 1, 10 * i + 9, 25] }],
+      })),
+    }] }],
+  }) }];
+  const score_points = [
+    { ...legacy, score: 1.5 }, { name: "计算", correct_rule: "解得 x=2", score: null },
+    { name: "检验", correct_rule: "代回原方程验证", score: 0 },
+  ];
+  const review = { input_images: [{ input_image_index: 1, coverage_evidence: "已核对各小问" }] };
+  const setPoints = (answer_index: number): ToolCall =>
+    ["patch_draft", { draft, updates: [{ question_id: 1, answer_index, fields: { score_points } }] }];
+  const steps: ToolCall[] = [
+    writeDraft(invalid), ["validate_draft", { draft }], writeDraft([{}, {}]),
+    setPoints(1), setPoints(2), ["export_final_result", { draft, review }],
+  ];
+  let step = 0;
+  const { app } = await fixture(t, {}, (body, reply) => {
+    if (step === 2 || step === 4 || step === 5) {
+      const report = JSON.parse(String(body.messages.findLast(m => m.role === "tool")?.content));
+      assert.equal(report.status, step === 5 ? "patched" : "invalid");
+      if (step === 4) assert.match(report.errors[0].reason, /未命中答案卷/);
+      if (step === 2) {
+        assert.equal(report.errors.length, invalid.length);
+        report.errors.forEach(({ path }: { path: string }, i: number) => assert(path.includes(`answers[${i}]`)));
+      }
+    }
+    sendSse(reply, step < steps.length ? [steps[step++]] : "done");
+  });
+  const input = { ...request.input, answer_images: request.input.paper_images, question_boxes: false };
+  const response = await app.inject({ method: "POST", url, payload: { ...request, input } });
+  assert.equal(response.statusCode, 200, response.body);
+  const { result, artifacts } = response.json();
+  const [first, second] = result.input_images[0].questions[0].answers;
+  assert.deepEqual(first.score_points, [{ ...legacy, score: null }]);
+  assert.deepEqual(second.score_points, score_points);
+  assert.deepEqual(JSON.parse(await readFile(artifacts.json, "utf8")), result);
+});
+
 for (const withKey of [false, true]) {
   test("card-only geometry, caches, shared slots and report, answer_images=" + withKey, async (t) => {
     const draft = "work/draft.json";
@@ -723,8 +774,12 @@ test("Pi reads skill-relative references and distinguishes missing files from bl
         ["read", { path: "grading/quick-guide.txt" }],
         ["read", { path: "references/examples/cloze-answer-bracket.jpg" }],
         ["read", { path: "cloze-option-row.jpg" }],
+        ["read", { path: "../answer-images.md" }],
+        ["read", { path: "../answer-images.md#分值约定" }],
+        ["read", { path: join(paperSkill, "references/answer-images.md") + "#分值约定" }],
         ["read", { path: "references/missing-fixture.md" }],
         ["read", { path: "../another-run/work/draft.json" }],
+        ["read", { path: "../../answer-images.md" }],
       ]);
       return;
     }
@@ -733,6 +788,9 @@ test("Pi reads skill-relative references and distinguishes missing files from bl
     assert.match(String(toolMessages[1].content), /书面作答评阅参考/);
     assert.match(String(toolMessages[2].content), /Read image file/);
     assert.match(String(toolMessages[3].content), /Read image file/);
+    assert.match(String(toolMessages[4].content), /答案卷与逐项取答/);
+    assert.match(String(toolMessages[5].content), /## 分值约定/);
+    assert.equal(toolMessages[6].content, toolMessages[5].content);
     assert(body.messages.some(({ content }) => Array.isArray(content)
       && content.some(({ image_url }) => image_url?.url.startsWith("data:image/")
         && image_url.url !== `data:image/png;base64,${png}`)));
@@ -744,9 +802,9 @@ test("Pi reads skill-relative references and distinguishes missing files from bl
     runRoot, request.task_id, response.json().run_id, "trace/run.json",
   ), "utf8"));
   const records = trace.tools as Array<{ is_error: boolean; error_code?: string }>;
-  assert.equal(records.filter(({ is_error }) => !is_error).length, 4);
+  assert.equal(records.filter(({ is_error }) => !is_error).length, 7);
   assert.deepEqual(records.filter(({ is_error }) => is_error).map(({ error_code }) => error_code).sort(),
-    ["READ_NOT_FOUND", "READ_PATH_DENIED"]);
+    ["READ_NOT_FOUND", "READ_PATH_DENIED", "READ_PATH_DENIED"]);
 });
 
 test("progress logs appear before the run returns and exclude tool payloads", async (t) => {
