@@ -139,7 +139,10 @@ export class TurnRecorder {
   toolResult(id: string, content: unknown, details: unknown) {
     const call = this.pending.get(id);
     if (!call) return;
-    const batch = imageStart(content, this.elapsed(), call.tool === "read_reference_image" ? details : undefined);
+    const batch = imageStart(content, this.elapsed(), {
+      reference: call.tool === "read_reference_image" ? details : undefined,
+      preview: call.tool === "mark_and_compare_image" ? details : undefined,
+    });
     if (batch) call.images = batch;
   }
 

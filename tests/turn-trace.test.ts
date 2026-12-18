@@ -22,6 +22,8 @@ test("image timing handles overlapping calls, incomplete results and private met
   assert.equal(pending.duration_ms, 6);
   assert.equal(imageStart([{ type: "text", text: secret }], 0), undefined);
   assert.equal(imageStart([{ ...jpeg, data: "/9j//w==" }], 0)?.before[0].size, undefined);
+  assert.equal(imageStart([jpeg], 0, { preview: NaN })?.preview_ms, undefined);
+  assert.equal(imageStart([jpeg], 0, { preview: secret })?.preview_ms, undefined);
   recorder.start();
   for (const id of ["a", "b"]) recorder.toolStart(id, "read_reference_image", {});
   now = 5;
@@ -30,8 +32,13 @@ test("image timing handles overlapping calls, incomplete results and private met
   recorder.toolResult("a", [jpeg], { crop: -1, resize: 2, encode: secret });
   now = 11;
   recorder.toolEnd("b", { tool: "read_reference_image", is_error: false }, { content: [jpeg] });
+  recorder.toolStart("c", "mark_and_compare_image", {});
+  recorder.toolResult("c", [jpeg], 12.345);
+  recorder.toolEnd("c", { tool: "mark_and_compare_image", is_error: false }, { content: [jpeg] });
   recorder.end();
-  const [a, b] = recorder.turns[0].tools;
+  const [a, b, c] = recorder.turns[0].tools;
+  assert.equal(c.images?.preview_ms, 12.345);
+  assert.equal(c.images?.reference_ms, undefined);
   assert.equal(a.images?.duration_ms, undefined);
   assert.equal(a.images?.reference_ms, undefined);
   assert.deepEqual(b.images?.reference_ms, { crop: 1, resize: 0, encode: 0.55 });

@@ -71,15 +71,29 @@ export const paperInputSchema = {
 } as const;
 
 type Descriptor = { name: string; description: string; inputSchema: ToolDefinition["parameters"] };
+type Dimensions = Pick<ResizedImage, "originalWidth" | "originalHeight" | "width" | "height">;
+type PromptPreviews = { previews: Record<string, Dimensions & { mimeType: string }>; preview_ms: number };
 type Reply = {
   content: Array<TextContent | ImageContent>;
   isError?: boolean;
   _meta?: {
     reference_ms?: unknown;
-    preview?: Pick<ResizedImage, "originalWidth" | "originalHeight" | "width" | "height">;
+    preview?: Dimensions;
+    previews?: Record<number, Dimensions>;
+    preview_ms?: number;
   };
 };
 type Delivery = { status: string; json: string; html: string; digest: string; delivery_policy: unknown };
+
+function dimensionNote(image: ImageContent, size: Dimensions) {
+  return formatDimensionNote({ ...image, ...size, wasResized: true });
+}
+
+function optionalFile(path: string, signal: AbortSignal) {
+  return readFile(path, { signal }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+}
 
 export async function preparePaper(
   python: string, run: string, skill: string, input: PaperInput, signal: AbortSignal, defaultResize: boolean,
@@ -101,8 +115,8 @@ export async function preparePaper(
   const flags = ["--delivery-mode", policy.delivery_mode];
   if (!policy.question_boxes) flags.push("--no-question-boxes");
   if (!policy.material_boxes) flags.push("--no-material-boxes");
-  // Pi 1.8.0 defaults. Keep custom resize profiles and all localization images on Pi's own path.
-  if (defaultResize && (cards.length || answers.length)) {
+  // Pi 1.8.0 defaults. Keep custom resize profiles on Pi's own path.
+  if (defaultResize) {
     flags.push("--reference-preview-limits", "2000", String(4.5 * 1024 * 1024));
   }
 
@@ -126,7 +140,7 @@ export async function preparePaper(
         throw new RunError(400, "INVALID_IMAGE", "Each image must use standard padded base64");
       }
       const stem = String(index + 1).padStart(6, "0");
-      const path = join(dir, `${stem}.${image.mime_type === "image/jpeg" ? "jpg" : "png"}`);
+      const path = `${dir}/${stem}.${image.mime_type === "image/jpeg" ? "jpg" : "png"}`;
       await writeFile(join(run, "input", path), bytes, { signal, flag: "wx" });
       files.push({ path, image });
     }
@@ -169,32 +183,41 @@ export async function preparePaper(
           if (reply.isError) {
             throw new Error(reply.content[0]?.type === "text" ? reply.content[0].text : "Python tool failed");
           }
-          // A pre-sized attachment bypasses Pi's dimension note. Preserve the same
-          // nominal crop coordinates and note as the original tool + Pi would emit.
-          const preview = reply._meta?.preview;
-          const image = reply.content[1];
-          if (descriptor.name === "read_reference_image" && preview && image?.type === "image") {
-            const note = formatDimensionNote({ ...image, ...preview, wasResized: true });
-            if (note) reply.content.push({ type: "text", text: note });
+          // Pi puts tool hints immediately after the corresponding image. Insert
+          // backwards so the original MCP block indices remain valid.
+          const meta = reply._meta;
+          if (meta?.preview || meta?.previews) {
+            for (let i = reply.content.length - 1; i >= 0; i--) {
+              const image = reply.content[i];
+              const size = meta.previews?.[i] ?? (i === 1 ? meta.preview : undefined);
+              if (image.type !== "image" || !size) continue;
+              const text = dimensionNote(image, size);
+              if (text) reply.content.splice(i + 1, 0, { type: "text", text });
+            }
           }
           if (descriptor.name === "export_final_result" && reply.content[0]?.type === "text") {
             const candidate = JSON.parse(reply.content[0].text) as Delivery;
             if (candidate.status === "ready") delivery = candidate;
           }
-          return { content: reply.content, details: reply._meta?.reference_ms };
+          return { content: reply.content, details: meta?.reference_ms ?? meta?.preview_ms };
         },
       })),
     ];
     const images: ImageContent[] = [];
+    const promptDir = join(run, "work", "prompt");
+    const manifest = defaultResize && await optionalFile(join(promptDir, "previews.json"), signal);
+    const batch: PromptPreviews | undefined = manifest ? JSON.parse(manifest.toString("utf8")) : undefined;
+    const notes: string[] = [];
     for (const { path, image } of files) {
-      const corrected = await readFile(join(run, "work", "prompt", path), { signal }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      images.push({
-        type: "image",
-        mimeType: image.mime_type,
-        data: corrected?.toString("base64") ?? image.data,
-      });
+      const size = batch?.previews[path];
+      const file = join(promptDir, path);
+      const bytes = size ? await readFile(file + ".preview", { signal }) : await optionalFile(file, signal);
+      const block: ImageContent = {
+        type: "image", mimeType: size?.mimeType ?? image.mime_type, data: bytes?.toString("base64") ?? image.data,
+      };
+      images.push(block);
+      const note = size && dimensionNote(block, size);
+      if (note) notes.push(note);
     }
 
     const prompt = [
@@ -219,7 +242,8 @@ export async function preparePaper(
       input.instruction ? `\n${input.instruction}` : "",
     ].filter(Boolean).join("\n");
     return {
-      prompt,
+      prompt: notes.length ? prompt + "\n\n" + notes.join("\n") : prompt,
+      previewMs: batch?.preview_ms,
       images, tools, close: () => mcp.close(),
       async accept() {
         const output = join(run, "delivery");

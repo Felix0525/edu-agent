@@ -40,13 +40,16 @@ export interface ImageBatch {
   duration_ms?: number;
   before: ReturnType<typeof images>;
   after?: ReturnType<typeof images>;
+  preview_ms?: number;
   reference_ms?: { crop: number; resize: number; encode: number };
 }
 
-export function imageStart(content: unknown, started_ms: number, reference?: unknown): ImageBatch | undefined {
+export function imageStart(content: unknown, started_ms: number, metrics?: { reference?: unknown; preview?: unknown }): ImageBatch | undefined {
   const before = images(content);
   if (!before.length) return;
   const batch: ImageBatch = { started_ms, before };
+  const { reference, preview } = metrics ?? {};
+  if (typeof preview === "number" && Number.isFinite(preview) && preview >= 0) batch.preview_ms = preview;
   if (reference && typeof reference === "object") {
     const { crop, resize, encode } = reference as Record<string, unknown>;
     const time = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;

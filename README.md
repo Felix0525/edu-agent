@@ -168,16 +168,21 @@ data/runs/<task_id>/<run_id>/
 | `startup.workspace_ms`、`prepare_ms`、`session_ms` | 依次记录工作目录和 Skill 哈希、输入准备和 Python 工具启动、Pi 会话创建与绑定的耗时。 |
 | `startup.images` | 首轮附件从 Pi 的 `before_agent_start` 到 `agent_start` 的处理区间。 |
 | `turns[].tools[].images` | 带图工具从 `tool_result` 到 `tool_execution_end` 的处理区间，包括 Pi 的图片处理及事件调度。 |
+| `startup.images.preview_ms`、`turns[].tools[].images.preview_ms` | 启用预缩放时，记录 Python 生成首轮或 `mark_and_compare_image` 整批展示附件的毫秒数。分属 `startup.prepare_ms` 和工具自身的 `duration_ms`，不含后续 Pi 处理。 |
 | `turns[].tools[].images.reference_ms` | 仅参考图。`crop` 包含解码、方向校正和裁切，`resize` 是裁片缩放，`encode` 包括图片编码、格式选择和 Base64 编码。三项均在工具自身的 `duration_ms` 内，单位为毫秒。 |
 | `turns[].request_images` | 方舟请求体中内嵌图片的 `count` 和 `base64_bytes`，包括再次携带的历史图片。只统计图片数据段，无法由此推算网络流量或模型 token。 |
 
 每批图片的 `started_ms` 相对任务开始，`duration_ms` 为整批处理时间。由 `before` 和 `after` 查看各附件的 MIME、像素尺寸 `size` 和 Base64 字节数。只读有限长度的图片头，无法确定尺寸时省略 `size`。处理前后数量不同时不要按下标配对。中断时未观察到的字段可能缺失。工具完整耗时取 `ended_ms - started_ms`，其中已包含图片处理区间。
 
-#### 参考图缩放
+#### 模型展示图缩放
 
-仅 `read_reference_image` 使用这项优化。启用 Pi 1.8.0 默认图片处理时，若参考裁片按请求倍率计算的尺寸超过 2000 像素长边，Python 按 Pi 的先限宽再限高规则，从原裁片一次缩放到展示尺寸。比较 PNG 和 JPEG（质量 85、4:4:4、优化编码），选择字节更少的附件。小图沿用 PNG。初始附件、定位图、检测与叠图保持原处理流程。
+启用 Pi 1.8.0 默认图片处理时，首轮附件、`read_reference_image` 和 `mark_and_compare_image` 中长边超过 2000 像素的展示图，由 Python 按 Pi 先限宽再限高的顺序计算尺寸，使用 Lanczos 一次缩放。比较 PNG 和 JPEG（质量 85、4:4:4、优化编码），选择字节更少的附件。原始文件、取证与绘图分辨率、`read_image`、`detect_image`、草稿和导出坐标保持原样。各阶段独立生成展示图。
 
-`result.image_size` 保留按请求倍率和像素预算计算的尺寸，`images.before` 是 Python 实际交给 Pi 的附件。提前缩图时由宿主补上 Pi 的坐标换算说明。若无法得到有效尺寸、附件超过工具限制或 Base64 长度达到 4.5 MiB，则沿用原工具和 Pi 的限制处理。自定义模型缩放参数或停用自动缩放时不提前缩图。升级 Pi 时需复核这些默认值和尺寸说明。
+- 首轮从方向校正后的页面生成展示图，按请求顺序将尺寸换算说明附在提示词末尾。若大图存在透明通道且有透明像素、目标尺寸无效、预览生成失败，或仍有附件的 Base64 达到 4.5 MiB，则整批交回 Pi，避免混合图片的说明错序。
+- 复核先按原图生成完整叠图并应用原有附件数量及字节限制，仅对已选中的附件尝试预缩放。工具回复中尺寸说明紧跟对应图片，不改变证据文件、附件顺序及题区坐标。无法预处理的单张图片由 Pi 处理。
+- 参考图的 `result.image_size` 保留按请求倍率和像素预算计算的尺寸。若无法得到有效尺寸、附件超过工具限制或 Base64 长度达到 4.5 MiB，则沿用原工具和 Pi 的限制处理。
+
+`images.before` 为提交 Pi 时的附件。比较首轮开销应合看 `startup.prepare_ms` 和 `startup.images.duration_ms`，复核工具完整耗时取 `ended_ms - started_ms`。不要重复加上 `preview_ms`。自定义模型缩放参数或停用自动缩放时不提前缩图。升级 Pi 时需复核这些默认值和尺寸说明。
 
 任务结束后可从运行目录查看 `trace/run.json`。需要实时查看时，在 `.env` 设置 `RUN_PROGRESS_LOG=true`，用包含此功能的镜像重新创建容器，再运行 `docker logs --follow edu-agent`。日志按 `task_id` 和 `run_id` 标识每轮，记录模型请求和累计用量、工具开始与结束，以及每 30 秒一次的运行状态。默认只输出整轮开始、结束和异常。
 

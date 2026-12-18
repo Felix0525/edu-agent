@@ -117,7 +117,9 @@ export async function runAgent(
       noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
       extensionFactories: [(pi) => {
         pi.on("before_agent_start", event => {
-          if (event.messageType === "user" && !startup.images) startup.images = imageStart(event.images, elapsed());
+          if (event.messageType === "user" && !startup.images) {
+            startup.images = imageStart(event.images, elapsed(), { preview: prepared?.previewMs });
+          }
         });
         pi.on("tool_result", event => recorder.toolResult(event.toolCallId, event.content, event.details));
         pi.on("before_provider_request", event => {
